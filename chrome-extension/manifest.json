@@ -1,0 +1,16 @@
+{
+  "manifest_version": 3,
+  "name": "StreekBat Connector",
+  "version": "1.0.1",
+  "description": "1-click sync for your LeetCode session cookie with StreekBat.",
+  "permissions": ["cookies", "storage"],
+  "host_permissions": [
+    "https://leetcode.com/*",
+    "https://*.leetcode.com/*",
+    "https://streekbat.onrender.com/*",
+    "https://*.onrender.com/*"
+  ],
+  "action": {
+    "default_popup": "popup.html"
+  }
+}

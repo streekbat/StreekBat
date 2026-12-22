@@ -1,0 +1,51 @@
+name: StreekBat Daily Scheduler
+
+on:
+  schedule:
+    # 10:00 AM IST (04:30 UTC) - Morning Session Health Check
+    - cron: '30 4 * * *'
+    # 05:00 PM IST (11:30 UTC) - Evening Session Health Check
+    - cron: '30 11 * * *'
+    # 10:00 PM IST (16:30 UTC) - First Reminder
+    - cron: '30 16 * * *'
+    # 10:30 PM IST (17:00 UTC) - Busy Check Prompt
+    - cron: '0 17 * * *'
+    # 11:00 PM IST (17:30 UTC) - Grant / Deny Prompt
+    - cron: '30 17 * * *'
+    # 11:30 PM IST (18:00 UTC) - Auto-Rescue Fallback
+    - cron: '0 18 * * *'
+    # 08:00 AM IST (02:30 UTC) - Morning Audit Email
+    - cron: '30 2 * * *'
+  workflow_dispatch:
+    inputs:
+      endpoint:
+        description: 'Manual endpoint path (e.g. /cron/health-check or /cron/stage/remind)'
+        required: true
+        default: '/cron/health-check'
+
+jobs:
+  trigger:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Call Backend Cron Endpoint
+        env:
+          BACKEND_URL: ${{ secrets.BACKEND_URL }}
+          CRON_SECRET: ${{ secrets.CRON_SECRET }}
+          EVENT_CRON: ${{ github.event.schedule }}
+          MANUAL_ENDPOINT: ${{ github.event.inputs.endpoint }}
+        run: |
+          if [ -n "$MANUAL_ENDPOINT" ]; then
+            PATH_TO_CALL="$MANUAL_ENDPOINT"
+          else
+            case "$EVENT_CRON" in
+              "30 4 * * *"|"30 11 * * *") PATH_TO_CALL="/cron/health-check" ;;
+              "30 16 * * *") PATH_TO_CALL="/cron/stage/remind" ;;
+              "0 17 * * *")  PATH_TO_CALL="/cron/stage/busy_check" ;;
+              "30 17 * * *") PATH_TO_CALL="/cron/stage/grant_check" ;;
+              "0 18 * * *")  PATH_TO_CALL="/cron/stage/auto_rescue" ;;
+              "30 2 * * *")  PATH_TO_CALL="/cron/morning-email" ;;
+              *) echo "Unknown schedule"; exit 1 ;;
+            esac
+          fi
+          echo "Triggering $BACKEND_URL$PATH_TO_CALL"
+          curl -fsS -X POST "$BACKEND_URL$PATH_TO_CALL" -H "x-cron-secret: $CRON_SECRET"
