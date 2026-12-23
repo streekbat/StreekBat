@@ -93,7 +93,7 @@ def get_capacity_snapshot() -> dict:
         "daily_emails": int(os.getenv("LIMIT_DAILY_EMAILS", "300")),
         "monthly_jobs": int(os.getenv("LIMIT_MONTHLY_JOBS", "50000")),
         "daily_llm_calls": int(os.getenv("LIMIT_DAILY_LLM_CALLS", "1000")),
-        "active_users": int(os.getenv("LIMIT_ACTIVE_USERS", "30")),
+        "active_users": int(os.getenv("LIMIT_ACTIVE_USERS", "100")),
     }
     warn_pct = float(os.getenv("CAPACITY_WARN_PCT", "40"))
     crit_pct = float(os.getenv("CAPACITY_CRIT_PCT", "75"))

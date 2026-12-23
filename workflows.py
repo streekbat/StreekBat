@@ -19,6 +19,7 @@ from potd_factory import (
     verify_candidate_once,
 )
 from db import (
+    IST,
     ensure_daily_run,
     get_capacity_snapshot,
     get_db,
@@ -46,6 +47,16 @@ load_dotenv()
 
 inngest_client = inngest.Inngest(app_id="streekbat")
 
+VALID_EVENING_SLOTS = ("20:00", "20:30", "21:00", "21:30", "22:00")
+DEFAULT_EVENING_SLOT = "22:00"
+# Order keeps busy_check in the earliest wave so its 20m expiry finishes before T+60m auto_rescue
+STAGE_OFFSETS = (
+    ("busy_check", 30),
+    ("verify_retry", 90),
+    ("remind", 0),
+    ("auto_rescue", 60),
+)
+
 
 def is_dry_run() -> bool:
     return os.getenv("DRY_RUN", "true").lower() == "true"
@@ -65,6 +76,29 @@ def challenge_date(daily: dict) -> date:
         except ValueError:
             pass
     return today_utc()
+
+
+def _normalize_evening_slot(slot: str | None) -> str:
+    val = (slot or "").strip()
+    return val if val in VALID_EVENING_SLOTS else DEFAULT_EVENING_SLOT
+
+
+def _minutes_to_slot(total_minutes: int) -> str | None:
+    if total_minutes < 0 or total_minutes >= 24 * 60:
+        return None
+    hh, mm = divmod(total_minutes, 60)
+    candidate = f"{hh:02d}:{mm:02d}"
+    return candidate if candidate in VALID_EVENING_SLOTS else None
+
+
+def _format_ist_time(slot: str, offset_minutes: int = 0) -> str:
+    norm = _normalize_evening_slot(slot)
+    hh, mm = map(int, norm.split(":"))
+    total = (hh * 60 + mm + offset_minutes) % (24 * 60)
+    h24, m = divmod(total, 60)
+    suffix = "AM" if h24 < 12 else "PM"
+    h12 = h24 % 12 or 12
+    return f"{h12}:{m:02d} {suffix} IST"
 
 
 def _format_lc_feedback(res: dict) -> str:
@@ -189,12 +223,12 @@ async def _fan_out_staggered(
 )
 async def health_check_dispatch(ctx: inngest.Context) -> dict:
     def _load_ids():
+        increment_metric("job_runs")
         with get_db() as conn, conn.cursor() as cur:
             cur.execute("SELECT id FROM users")
             return [r["id"] for r in cur.fetchall()]
 
     user_ids = await ctx.step.run("load-user-ids", _load_ids)
-    increment_metric("job_runs")
     if user_ids:
         events = [inngest.Event(name="streekbat/health.user", data={"user_id": uid}) for uid in user_ids]
         await _fan_out_staggered(ctx, "fan-out-health", events, window_minutes=STAGGER_SLOT_MINUTES)
@@ -210,9 +244,9 @@ async def health_check_dispatch(ctx: inngest.Context) -> dict:
 )
 async def health_check_user(ctx: inngest.Context) -> dict:
     user_id = int(ctx.event.data["user_id"])
-    increment_metric("job_runs")
 
     def _check():
+        increment_metric("job_runs")
         with get_db() as conn, conn.cursor() as cur:
             cur.execute("SELECT * FROM users WHERE id=%s", (user_id,))
             u = cur.fetchone()
@@ -242,147 +276,127 @@ async def health_check_user(ctx: inngest.Context) -> dict:
 
 
 # ---------------------------------------------------------------------------
-# 2. DAILY STAGES (IST Schedule, UTC Challenge Keys, Multi-User SQL Filters)
-#    10:00 PM Remind | 10:30 PM 3-Button Check (auto-expires at 10:50 PM)
-#    11:00 PM Auto-Rescue | 11:30 PM Safety Net + Retry | 11:55 PM Final Audit
+# 2. FLEXIBLE EVENING PIPELINE (5 Slots: 8:00 PM - 10:00 PM IST, default 10 PM)
+#    Single 30-min dispatcher across 8:00 PM - 11:30 PM IST (8 ticks/day):
+#      T+0m Remind | T+30m Busy Check (expires T+50m) | T+60m Auto-Rescue | T+90m Verify/Retry
+#    11:55 PM IST Final Audit sweeps all slots.
 # ---------------------------------------------------------------------------
-async def _dispatch_stage(ctx: inngest.Context, stage: str) -> dict:
-    def _load_ids():
+@inngest_client.create_function(
+    fn_id="cron-evening-dispatcher",
+    trigger=inngest.TriggerCron(cron="TZ=Asia/Kolkata 0,30 20-23 * * *"),
+    retries=2,
+)
+async def cron_evening_dispatcher(ctx: inngest.Context) -> dict:
+    def _load_tick():
+        increment_metric("job_runs")
+        now_ist = datetime.now(IST)
+        raw_minutes = now_ist.hour * 60 + now_ist.minute
+        tick_minutes = ((raw_minutes + 15) // 30) * 30
+        if tick_minutes >= 24 * 60:
+            return {"tick": "24:00", "items": [], "counts": {}}
+
+        tick_hh, tick_mm = divmod(tick_minutes, 60)
+        tick_label = f"{tick_hh:02d}:{tick_mm:02d}"
         rdate = today_utc()
         ist_today = today_ist()
+
+        items = []
+        counts = {}
+
         with get_db() as conn, conn.cursor() as cur:
-            if stage == "remind":
-                cur.execute(
-                    """
-                    SELECT DISTINCT u.id
-                    FROM users u
-                    LEFT JOIN daily_runs dr
-                      ON dr.user_id = u.id AND dr.run_date = %s
-                    WHERE u.session_valid = TRUE
-                      AND (u.vacation_until IS NULL OR u.vacation_until < %s)
-                      AND (dr.status IS NULL OR dr.status NOT IN ('ALREADY_SOLVED', 'RESCUED', 'USER_DECLINED'))
-                    """,
-                    (rdate, ist_today),
-                )
-            elif stage == "busy_check":
-                cur.execute(
-                    """
-                    SELECT DISTINCT u.id
-                    FROM users u
-                    LEFT JOIN daily_runs dr
-                      ON dr.user_id = u.id AND dr.run_date = %s
-                    WHERE u.session_valid = TRUE
-                      AND (u.vacation_until IS NULL OR u.vacation_until < %s)
-                      AND (dr.status IS NULL OR dr.status NOT IN (
-                          'ALREADY_SOLVED', 'RESCUED', 'USER_DECLINED', 'USER_PROMISED', 'RESCUE_QUEUED'
-                      ))
-                    """,
-                    (rdate, ist_today),
-                )
-            elif stage == "auto_rescue":
-                cur.execute(
-                    """
-                    SELECT DISTINCT u.id
-                    FROM users u
-                    LEFT JOIN daily_runs dr
-                      ON dr.user_id = u.id AND dr.run_date = %s
-                    WHERE u.session_valid = TRUE
-                      AND (u.auto_fallback_consent = TRUE OR (u.vacation_until IS NOT NULL AND u.vacation_until >= %s))
-                      AND (dr.status IS NULL OR dr.status NOT IN (
-                          'ALREADY_SOLVED', 'RESCUED', 'USER_DECLINED', 'USER_PROMISED', 'RESCUE_QUEUED'
-                      ))
-                    """,
-                    (rdate, ist_today),
-                )
-            elif stage == "verify_retry":
-                cur.execute(
-                    """
-                    SELECT DISTINCT u.id
-                    FROM users u
-                    LEFT JOIN daily_runs dr
-                      ON dr.user_id = u.id AND dr.run_date = %s
-                    WHERE u.session_valid = TRUE
-                      AND (u.auto_fallback_consent = TRUE OR (u.vacation_until IS NOT NULL AND u.vacation_until >= %s))
-                      AND (dr.status IS NULL OR dr.status NOT IN (
-                          'ALREADY_SOLVED', 'RESCUED', 'USER_DECLINED', 'RESCUE_QUEUED'
-                      ))
-                    """,
-                    (rdate, ist_today),
-                )
-            elif stage == "final_audit":
-                # Includes session_valid=FALSE so early-expired cookies never slip past 11:55 PM silently
-                cur.execute(
-                    """
-                    SELECT DISTINCT u.id
-                    FROM users u
-                    LEFT JOIN daily_runs dr
-                      ON dr.user_id = u.id AND dr.run_date = %s
-                    WHERE (u.auto_fallback_consent = TRUE OR (u.vacation_until IS NOT NULL AND u.vacation_until >= %s))
-                      AND (dr.status IS NULL OR dr.status NOT IN ('ALREADY_SOLVED', 'RESCUED', 'USER_DECLINED'))
-                    """,
-                    (rdate, ist_today),
-                )
-            else:
-                return []
-            return [r["id"] for r in cur.fetchall()]
+            for stage, offset in STAGE_OFFSETS:
+                target_slot = _minutes_to_slot(tick_minutes - offset)
+                if not target_slot:
+                    continue
 
-    user_ids = await ctx.step.run("load-active-users", _load_ids)
-    increment_metric("job_runs")
-    slot_windows = {
-        "remind": STAGGER_SLOT_MINUTES,
-        "busy_check": STAGGER_SLOT_MINUTES,
-        "auto_rescue": STAGGER_SLOT_MINUTES,
-        "verify_retry": min(15, STAGGER_SLOT_MINUTES),
-        "final_audit": 0,
-    }
-    if user_ids:
+                if stage == "remind":
+                    cur.execute(
+                        """
+                        SELECT DISTINCT u.id
+                        FROM users u
+                        LEFT JOIN daily_runs dr
+                          ON dr.user_id = u.id AND dr.run_date = %s
+                        WHERE u.session_valid = TRUE
+                          AND COALESCE(u.evening_slot, '22:00') = %s
+                          AND (u.vacation_until IS NULL OR u.vacation_until < %s)
+                          AND (dr.status IS NULL OR dr.status NOT IN ('ALREADY_SOLVED', 'RESCUED', 'USER_DECLINED'))
+                        """,
+                        (rdate, target_slot, ist_today),
+                    )
+                elif stage == "busy_check":
+                    cur.execute(
+                        """
+                        SELECT DISTINCT u.id
+                        FROM users u
+                        LEFT JOIN daily_runs dr
+                          ON dr.user_id = u.id AND dr.run_date = %s
+                        WHERE u.session_valid = TRUE
+                          AND COALESCE(u.evening_slot, '22:00') = %s
+                          AND (u.vacation_until IS NULL OR u.vacation_until < %s)
+                          AND (dr.status IS NULL OR dr.status NOT IN (
+                              'ALREADY_SOLVED', 'RESCUED', 'USER_DECLINED', 'USER_PROMISED', 'RESCUE_QUEUED'
+                          ))
+                        """,
+                        (rdate, target_slot, ist_today),
+                    )
+                elif stage == "auto_rescue":
+                    cur.execute(
+                        """
+                        SELECT DISTINCT u.id
+                        FROM users u
+                        LEFT JOIN daily_runs dr
+                          ON dr.user_id = u.id AND dr.run_date = %s
+                        WHERE u.session_valid = TRUE
+                          AND COALESCE(u.evening_slot, '22:00') = %s
+                          AND (u.auto_fallback_consent = TRUE OR (u.vacation_until IS NOT NULL AND u.vacation_until >= %s))
+                          AND (dr.status IS NULL OR dr.status NOT IN (
+                              'ALREADY_SOLVED', 'RESCUED', 'USER_DECLINED', 'USER_PROMISED', 'RESCUE_QUEUED'
+                          ))
+                        """,
+                        (rdate, target_slot, ist_today),
+                    )
+                elif stage == "verify_retry":
+                    cur.execute(
+                        """
+                        SELECT DISTINCT u.id
+                        FROM users u
+                        LEFT JOIN daily_runs dr
+                          ON dr.user_id = u.id AND dr.run_date = %s
+                        WHERE u.session_valid = TRUE
+                          AND COALESCE(u.evening_slot, '22:00') = %s
+                          AND (u.auto_fallback_consent = TRUE OR (u.vacation_until IS NOT NULL AND u.vacation_until >= %s))
+                          AND (dr.status IS NULL OR dr.status NOT IN (
+                              'ALREADY_SOLVED', 'RESCUED', 'USER_DECLINED', 'RESCUE_QUEUED'
+                          ))
+                        """,
+                        (rdate, target_slot, ist_today),
+                    )
+
+                uids = [r["id"] for r in cur.fetchall()]
+                counts[f"{stage}@{target_slot}"] = len(uids)
+                for uid in uids:
+                    items.append({"user_id": uid, "stage": stage})
+
+        return {"tick": tick_label, "items": items, "counts": counts}
+
+    tick_data = await ctx.step.run("load-evening-tick", _load_tick)
+    items = tick_data["items"]
+    if items:
+        has_busy = any(item["stage"] == "busy_check" for item in items)
+        window_minutes = min(5, STAGGER_SLOT_MINUTES) if has_busy else min(15, STAGGER_SLOT_MINUTES)
         events = [
-            inngest.Event(name="streekbat/stage.user", data={"user_id": uid, "stage": stage})
-            for uid in user_ids
+            inngest.Event(
+                name="streekbat/stage.user",
+                data={"user_id": item["user_id"], "stage": item["stage"]},
+            )
+            for item in items
         ]
-        await _fan_out_staggered(
-            ctx,
-            f"fan-out-{stage}",
-            events,
-            window_minutes=slot_windows.get(stage, STAGGER_SLOT_MINUTES),
-        )
-    return {"stage": stage, "dispatched": len(user_ids)}
-
-
-@inngest_client.create_function(
-    fn_id="cron-stage-remind",
-    trigger=inngest.TriggerCron(cron="TZ=Asia/Kolkata 0 22 * * *"),
-    retries=2,
-)
-async def cron_stage_remind(ctx: inngest.Context) -> dict:
-    return await _dispatch_stage(ctx, "remind")
-
-
-@inngest_client.create_function(
-    fn_id="cron-stage-busy-check",
-    trigger=inngest.TriggerCron(cron="TZ=Asia/Kolkata 30 22 * * *"),
-    retries=2,
-)
-async def cron_stage_busy_check(ctx: inngest.Context) -> dict:
-    return await _dispatch_stage(ctx, "busy_check")
-
-
-@inngest_client.create_function(
-    fn_id="cron-stage-auto-rescue",
-    trigger=inngest.TriggerCron(cron="TZ=Asia/Kolkata 0 23 * * *"),
-    retries=2,
-)
-async def cron_stage_auto_rescue(ctx: inngest.Context) -> dict:
-    return await _dispatch_stage(ctx, "auto_rescue")
-
-
-@inngest_client.create_function(
-    fn_id="cron-stage-verify-retry",
-    trigger=inngest.TriggerCron(cron="TZ=Asia/Kolkata 30 23 * * *"),
-    retries=2,
-)
-async def cron_stage_verify_retry(ctx: inngest.Context) -> dict:
-    return await _dispatch_stage(ctx, "verify_retry")
+        await _fan_out_staggered(ctx, "fan-out-evening", events, window_minutes=window_minutes)
+    return {
+        "tick": tick_data["tick"],
+        "dispatched": len(items),
+        "counts": tick_data["counts"],
+    }
 
 
 @inngest_client.create_function(
@@ -391,7 +405,33 @@ async def cron_stage_verify_retry(ctx: inngest.Context) -> dict:
     retries=2,
 )
 async def cron_stage_final_audit(ctx: inngest.Context) -> dict:
-    return await _dispatch_stage(ctx, "final_audit")
+    def _load_final_audit():
+        increment_metric("job_runs")
+        rdate = today_utc()
+        ist_today = today_ist()
+        with get_db() as conn, conn.cursor() as cur:
+            # Includes session_valid=FALSE so early-expired cookies never slip past 11:55 PM silently
+            cur.execute(
+                """
+                SELECT DISTINCT u.id
+                FROM users u
+                LEFT JOIN daily_runs dr
+                  ON dr.user_id = u.id AND dr.run_date = %s
+                WHERE (u.auto_fallback_consent = TRUE OR (u.vacation_until IS NOT NULL AND u.vacation_until >= %s))
+                  AND (dr.status IS NULL OR dr.status NOT IN ('ALREADY_SOLVED', 'RESCUED', 'USER_DECLINED'))
+                """,
+                (rdate, ist_today),
+            )
+            return [r["id"] for r in cur.fetchall()]
+
+    user_ids = await ctx.step.run("load-final-audit-users", _load_final_audit)
+    if user_ids:
+        events = [
+            inngest.Event(name="streekbat/stage.user", data={"user_id": uid, "stage": "final_audit"})
+            for uid in user_ids
+        ]
+        await _fan_out_staggered(ctx, "fan-out-final_audit", events, window_minutes=0)
+    return {"stage": "final_audit", "dispatched": len(user_ids)}
 
 
 @inngest_client.create_function(
@@ -407,9 +447,9 @@ async def cron_stage_final_audit(ctx: inngest.Context) -> dict:
 async def process_stage_user(ctx: inngest.Context) -> dict:
     user_id = int(ctx.event.data["user_id"])
     stage = str(ctx.event.data["stage"])
-    increment_metric("job_runs")
 
     def _evaluate():
+        increment_metric("job_runs")
         with get_db() as conn, conn.cursor() as cur:
             if stage == "final_audit":
                 cur.execute("SELECT * FROM users WHERE id=%s", (user_id,))
@@ -418,6 +458,13 @@ async def process_stage_user(ctx: inngest.Context) -> dict:
             u = cur.fetchone()
             if not u:
                 return {"action": "skip", "reason": "inactive"}
+
+            user_slot = _normalize_evening_slot(u.get("evening_slot"))
+            slot_label = _format_ist_time(user_slot, 0)
+            busy_label = _format_ist_time(user_slot, 30)
+            expire_label = _format_ist_time(user_slot, 50)
+            rescue_label = _format_ist_time(user_slot, 60)
+            verify_label = _format_ist_time(user_slot, 90)
 
             daily = fetch_daily_problem(decrypt_text(u["enc_session"]), decrypt_text(u["enc_csrf"]))
             if daily.get("is_signed_in"):
@@ -472,7 +519,12 @@ async def process_stage_user(ctx: inngest.Context) -> dict:
 
             if stage == "remind" and not on_vacation:
                 cur.execute("UPDATE daily_runs SET status='REMINDED', updated_at=NOW() WHERE id=%s", (run["id"],))
-                return {"action": "remind", "chat_id": u["telegram_chat_id"], "title": daily["title"]}
+                return {
+                    "action": "remind",
+                    "chat_id": u["telegram_chat_id"],
+                    "title": daily["title"],
+                    "slot_label": slot_label,
+                }
 
             if stage == "busy_check" and not on_vacation:
                 if run["status"] in ("USER_PROMISED", "RESCUE_QUEUED"):
@@ -483,6 +535,7 @@ async def process_stage_user(ctx: inngest.Context) -> dict:
                     "chat_id": u["telegram_chat_id"],
                     "title": daily["title"],
                     "run_id": int(run["id"]),
+                    "busy_label": busy_label,
                 }
 
             if stage == "auto_rescue":
@@ -493,7 +546,7 @@ async def process_stage_user(ctx: inngest.Context) -> dict:
                         reason = "Travel/Vacation mode active"
                         notice = f"Travel mode active — StreekBat is solving today's POTD ({daily['title']}) now..."
                     else:
-                        reason = "No response by 10:50 PM (11:00 PM auto-rescue)"
+                        reason = f"No response by {expire_label} ({rescue_label} auto-rescue)"
                         notice = f"No response — StreekBat auto-rescue triggered for {daily['title']}..."
                     return {
                         "action": "trigger_rescue",
@@ -508,11 +561,11 @@ async def process_stage_user(ctx: inngest.Context) -> dict:
                     return {"action": "skip", "reason": "RESCUE_QUEUED"}
                 if on_vacation or u["auto_fallback_consent"]:
                     if run["status"] == "USER_PROMISED":
-                        reason = "11:30 PM safety net triggered (promised problem still unsolved)"
-                        notice = f"11:30 PM safety net triggered — {daily['title']} abhi unsolved hai, StreekBat solve kar raha hai..."
+                        reason = f"{verify_label} safety net triggered (promised problem still unsolved)"
+                        notice = f"{verify_label} safety net triggered — {daily['title']} abhi unsolved hai, StreekBat solve kar raha hai..."
                     else:
-                        reason = "11:30 PM silent verification found POTD still unsolved (emergency retry)"
-                        notice = f"11:30 PM retry triggered — {daily['title']} abhi unsolved hai, StreekBat phir se try kar raha hai..."
+                        reason = f"{verify_label} silent verification found POTD still unsolved (emergency retry)"
+                        notice = f"{verify_label} retry triggered — {daily['title']} abhi unsolved hai, StreekBat phir se try kar raha hai..."
                     return {
                         "action": "trigger_rescue",
                         "reason": reason,
@@ -603,7 +656,7 @@ async def process_stage_user(ctx: inngest.Context) -> dict:
             "send-remind",
             lambda: send_telegram(
                 decision["chat_id"],
-                f"10:00 PM Reminder: Aaj ka LeetCode Daily ({decision['title']}) abhi pending hai. Streak bachane ke liye solve kar lijiye!",
+                f"Evening Reminder (Slot: {decision['slot_label']}): Aaj ka LeetCode Daily ({decision['title']}) abhi pending hai. Streak bachane ke liye solve kar lijiye!",
             ),
         )
     elif act == "busy_check":
@@ -611,12 +664,12 @@ async def process_stage_user(ctx: inngest.Context) -> dict:
             "send-busy-check",
             lambda: send_telegram(
                 decision["chat_id"],
-                f"10:30 PM Check: {decision['title']} abhi unsolved hai. Are you busy somewhere?",
+                f"{decision['busy_label']} Check: {decision['title']} abhi unsolved hai. Are you busy somewhere?",
                 buttons=build_busy_check_buttons(decision["run_id"]),
             ),
         )
 
-        # Self-expiring 10:50 PM button window (0 extra crons, 0 extra DB columns)
+        # Self-expiring T+50m button window (0 extra crons, 0 extra DB columns)
         wait_seconds = 20 if is_dry_run() else 20 * 60
         await ctx.step.sleep("wait-busy-window", timedelta(seconds=wait_seconds))
 
@@ -684,7 +737,7 @@ async def process_stage_user(ctx: inngest.Context) -> dict:
                 last_verdict=str(decision.get("last_verdict") or "-"),
                 details=(
                     "11:55 PM IST live verification confirmed today's LeetCode POTD is still unsolved "
-                    "after both 11:00 PM auto-rescue and 11:30 PM emergency retry."
+                    "after both auto-rescue and safety-net retry."
                 ),
             )
             if ok:
@@ -716,7 +769,6 @@ async def rescue_user(ctx: inngest.Context) -> dict:
     use_jitter = bool(ctx.event.data.get("jitter", False))
     force = bool(ctx.event.data.get("force", False))
     trigger_notice = str(ctx.event.data.get("trigger_notice") or "")
-    increment_metric("job_runs")
 
     if use_jitter:
         delay = random.randint(3, 8) if is_dry_run() else random.randint(45, 180)
@@ -724,6 +776,7 @@ async def rescue_user(ctx: inngest.Context) -> dict:
 
     # Step A: Load user & fetch today's active UTC daily problem
     def _fetch():
+        increment_metric("job_runs")
         with get_db() as conn, conn.cursor() as cur:
             cur.execute("SELECT * FROM users WHERE id=%s", (user_id,))
             u = cur.fetchone()
@@ -1020,6 +1073,7 @@ async def rescue_user(ctx: inngest.Context) -> dict:
 )
 async def morning_email_dispatch(ctx: inngest.Context) -> dict:
     def _load_runs():
+        increment_metric("job_runs")
         yesterday = today_utc() - timedelta(days=1)
         ist_day = today_ist()
         with get_db() as conn, conn.cursor() as cur:
@@ -1048,7 +1102,6 @@ async def morning_email_dispatch(ctx: inngest.Context) -> dict:
             return {"sent_today": sent_today, "rows": rows}
 
     data = await ctx.step.run("load-unsent-runs", _load_runs)
-    increment_metric("job_runs")
     rows = data["rows"]
     remaining = max(0, MAX_DAILY_EMAILS - data["sent_today"])
     to_send = rows[:remaining]
@@ -1082,9 +1135,9 @@ async def morning_email_dispatch(ctx: inngest.Context) -> dict:
 )
 async def morning_email_user(ctx: inngest.Context) -> dict:
     run_id = int(ctx.event.data["run_id"])
-    increment_metric("job_runs")
 
     def _load():
+        increment_metric("job_runs")
         with get_db() as conn, conn.cursor() as cur:
             cur.execute(
                 """
@@ -1142,8 +1195,11 @@ async def morning_email_user(ctx: inngest.Context) -> dict:
     retries=2,
 )
 async def capacity_guardrail_monitor(ctx: inngest.Context) -> dict:
-    increment_metric("job_runs")
-    snapshot = await ctx.step.run("collect-capacity", get_capacity_snapshot)
+    def _collect():
+        increment_metric("job_runs")
+        return get_capacity_snapshot()
+
+    snapshot = await ctx.step.run("collect-capacity", _collect)
 
     send_always = os.getenv("CAPACITY_DAILY_DIGEST", "false").lower() == "true"
     if snapshot["alerts"] or send_always:
@@ -1164,8 +1220,11 @@ async def capacity_guardrail_monitor(ctx: inngest.Context) -> dict:
     on_failure=notify_admin_failure,
 )
 async def potd_factory_daily(ctx: inngest.Context) -> dict:
-    increment_metric("job_runs")
-    potd = await ctx.step.run("fetch-and-cache-potd", fetch_and_cache_potd)
+    def _fetch_potd():
+        increment_metric("job_runs")
+        return fetch_and_cache_potd()
+
+    potd = await ctx.step.run("fetch-and-cache-potd", _fetch_potd)
     results = {}
     ran_live_check = False
 
@@ -1231,10 +1290,7 @@ ALL_FUNCTIONS = [
     potd_factory_daily,
     health_check_dispatch,
     health_check_user,
-    cron_stage_remind,
-    cron_stage_busy_check,
-    cron_stage_auto_rescue,
-    cron_stage_verify_retry,
+    cron_evening_dispatcher,
     cron_stage_final_audit,
     process_stage_user,
     rescue_user,

@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "StreekBat Connector",
   "version": "1.1.0",
-  "description": "1-click sync for your LeetCode session cookie with StreekBat.",
+  "description": "Connect your LeetCode account to StreekBat.",
   "permissions": ["cookies", "storage"],
   "host_permissions": [
     "https://leetcode.com/*",

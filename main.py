@@ -30,9 +30,27 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+VALID_EVENING_SLOTS = ("20:00", "20:30", "21:00", "21:30", "22:00")
+DEFAULT_EVENING_SLOT = "22:00"
+
 
 def today_utc():
     return datetime.now(timezone.utc).date()
+
+
+def _normalize_evening_slot(slot: str | None) -> str:
+    val = (slot or "").strip()
+    return val if val in VALID_EVENING_SLOTS else DEFAULT_EVENING_SLOT
+
+
+def _format_ist_time(slot: str, offset_minutes: int = 0) -> str:
+    norm = _normalize_evening_slot(slot)
+    hh, mm = map(int, norm.split(":"))
+    total = (hh * 60 + mm + offset_minutes) % (24 * 60)
+    h24, m = divmod(total, 60)
+    suffix = "AM" if h24 < 12 else "PM"
+    h12 = h24 % 12 or 12
+    return f"{h12}:{m:02d} {suffix} IST"
 
 
 def verify_secret(x_cron_secret: str | None):
@@ -47,6 +65,7 @@ class ConnectPayload(BaseModel):
     leetcode_session: str
     csrf_token: str
     preferred_lang: str = "python3"
+    evening_slot: str = DEFAULT_EVENING_SLOT
     auto_fallback_consent: bool = True
 
 
@@ -88,6 +107,12 @@ def public_capacity():
 
 @app.post("/connect")
 def connect_user(data: ConnectPayload):
+    email = data.email.strip().lower()
+    if not email:
+        return {"connected": False, "detail": "Valid email is required."}
+
+    evening_slot = _normalize_evening_slot(data.evening_slot)
+
     health = check_session_health(data.leetcode_session, data.csrf_token)
     if not health.get("ok") or not health.get("is_signed_in"):
         return {"connected": False, "detail": health}
@@ -96,7 +121,17 @@ def connect_user(data: ConnectPayload):
     enc_csrf = encrypt_text(data.csrf_token)
 
     with get_db() as conn, conn.cursor() as cur:
-        cur.execute("SELECT 1 FROM users WHERE email = %s LIMIT 1", (data.email,))
+        cur.execute("SELECT email FROM users WHERE telegram_chat_id = %s LIMIT 1", (data.telegram_chat_id,))
+        tg_owner = cur.fetchone()
+        if tg_owner:
+            owner_email = tg_owner["email"] if isinstance(tg_owner, dict) else tg_owner[0]
+            if (owner_email or "").strip().lower() != email:
+                return {
+                    "connected": False,
+                    "detail": "This Telegram Chat ID is already linked to another email.",
+                }
+
+        cur.execute("SELECT 1 FROM users WHERE email = %s LIMIT 1", (email,))
         is_existing = cur.fetchone() is not None
         if not is_existing:
             used = _count_users(cur)
@@ -112,33 +147,40 @@ def connect_user(data: ConnectPayload):
             """
             INSERT INTO users (
                 email, leetcode_username, telegram_chat_id,
-                enc_session, enc_csrf, preferred_lang,
+                enc_session, enc_csrf, preferred_lang, evening_slot,
                 auto_fallback_consent, session_valid, session_synced_at
             )
-            VALUES (%s, %s, %s, %s, %s, %s, %s, TRUE, NOW())
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, TRUE, NOW())
             ON CONFLICT (email) DO UPDATE SET
                 leetcode_username = EXCLUDED.leetcode_username,
                 telegram_chat_id = EXCLUDED.telegram_chat_id,
                 enc_session = EXCLUDED.enc_session,
                 enc_csrf = EXCLUDED.enc_csrf,
                 preferred_lang = EXCLUDED.preferred_lang,
+                evening_slot = EXCLUDED.evening_slot,
                 auto_fallback_consent = EXCLUDED.auto_fallback_consent,
                 session_valid = TRUE,
                 session_synced_at = NOW(),
                 updated_at = NOW();
             """,
             (
-                data.email,
+                email,
                 health["username"],
                 data.telegram_chat_id,
                 enc_sess,
                 enc_csrf,
                 data.preferred_lang,
+                evening_slot,
                 data.auto_fallback_consent,
             ),
         )
 
-    return {"connected": True, "username": health["username"], "shard_id": SHARD_ID}
+    return {
+        "connected": True,
+        "username": health["username"],
+        "shard_id": SHARD_ID,
+        "evening_slot": evening_slot,
+    }
 
 
 @app.post("/telegram/webhook")
@@ -166,6 +208,10 @@ async def telegram_webhook(req: Request):
         if chat_id != get_admin_chat_id():
             await answer_callback(cb_id, text="Unauthorized", show_alert=True)
             return {"ok": False, "error": "unauthorized"}
+
+        if not ref.isdigit():
+            await answer_callback(cb_id, text="Invalid target")
+            return {"ok": False, "error": "invalid_ref"}
 
         target_uid = int(ref)
         await remove_telegram_buttons(chat_id, message_id)
@@ -220,7 +266,7 @@ async def telegram_webhook(req: Request):
 
     # 3. User lookup
     with get_db() as conn, conn.cursor() as cur:
-        cur.execute("SELECT id FROM users WHERE telegram_chat_id=%s", (chat_id,))
+        cur.execute("SELECT id, evening_slot FROM users WHERE telegram_chat_id=%s", (chat_id,))
         user = cur.fetchone()
 
     if not user:
@@ -230,6 +276,10 @@ async def telegram_webhook(req: Request):
         return {"ok": False}
 
     user_id = int(user["id"])
+    user_slot = _normalize_evening_slot(user.get("evening_slot"))
+    busy_time = _format_ist_time(user_slot, 30)
+    rescue_time = _format_ist_time(user_slot, 60)
+    verify_time = _format_ist_time(user_slot, 90)
 
     # Map button actions -> target DB status
     action_to_status = {
@@ -246,7 +296,7 @@ async def telegram_webhook(req: Request):
         return {"ok": True, "ignored": action}
 
     # 4. Single universal rule: buttons ONLY work while status == 'BUSY_ASKED' for today's UTC run.
-    # Atomic UPDATE prevents double-taps and 10:50 PM cleanup races across all users.
+    # Atomic UPDATE prevents double-taps and T+50m cleanup races across all users.
     with get_db() as conn, conn.cursor() as cur:
         if ref.isdigit():
             cur.execute(
@@ -287,7 +337,7 @@ async def telegram_webhook(req: Request):
                     name="streekbat/rescue.requested",
                     data={
                         "user_id": user_id,
-                        "reason": "User confirmed busy at 10:30 PM",
+                        "reason": f"User confirmed busy at {busy_time}",
                         "jitter": False,
                         "force": True,
                     },
@@ -299,17 +349,17 @@ async def telegram_webhook(req: Request):
                     "UPDATE daily_runs SET status='FAILED', updated_at=NOW() WHERE id=%s",
                     (run_id,),
                 )
-            await answer_callback(cb_id, text="Queue failed, will retry at 11 PM")
+            await answer_callback(cb_id, text=f"Queue failed, will retry at {rescue_time}")
             raise
 
         await answer_callback(cb_id, text="StreekBat triggered!")
         await send_telegram(chat_id, "Thik hai, StreekBat abhi aapka POTD solve kar raha hai...")
 
     elif target_status == "USER_PROMISED":
-        await answer_callback(cb_id, text="Snoozed to 11:30 PM")
+        await answer_callback(cb_id, text=f"Snoozed to {verify_time}")
         await send_telegram(
             chat_id,
-            "Cool, 11:00 PM skip kar diya. Aaram se solve kijiye — agar 11:30 PM tak unsolved raha toh StreekBat safety net sambhal lega.",
+            f"Cool, {rescue_time} skip kar diya. Aaram se solve kijiye — agar {verify_time} tak unsolved raha toh StreekBat safety net sambhal lega.",
         )
 
     elif target_status == "USER_DECLINED":

@@ -6,6 +6,7 @@ CREATE TABLE IF NOT EXISTS users (
     enc_session TEXT NOT NULL,
     enc_csrf TEXT NOT NULL,
     preferred_lang VARCHAR(30) DEFAULT 'python3',
+    evening_slot VARCHAR(5) NOT NULL DEFAULT '22:00',
     style_notes TEXT DEFAULT 'short variable names like mp, res, ans; zero comments; clean concise loops',
     auto_fallback_consent BOOLEAN DEFAULT TRUE,
     vacation_until DATE,

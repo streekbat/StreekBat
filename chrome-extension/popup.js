@@ -6,6 +6,7 @@ const FALLBACK_SHARD = {
   id: "shard-1",
   url: "https://streek-bat-pi.vercel.app"
 };
+const DEFAULT_EVENING_SLOT = "22:00";
 
 function cleanUrl(u) {
   return (u || "").trim().replace(/\/$/, "");
@@ -22,18 +23,12 @@ async function fetchActiveShards() {
         .map((s) => ({ id: s.id || "shard", url: cleanUrl(s.url) }));
       if (active.length > 0) return active;
     } catch (_) {
-      // Try next registry mirror
     }
   }
   return [FALLBACK_SHARD];
 }
 
-async function buildCandidateShards(email, customUrl, saved) {
-  if (customUrl) {
-    return [{ id: "custom", url: customUrl }];
-  }
-
-  // Returning user with same email sticks to their assigned shard first
+async function buildCandidateShards(email, saved) {
   if (saved.assignedEmail === email && saved.assignedShardUrl) {
     return [{ id: saved.assignedShardId || "assigned", url: cleanUrl(saved.assignedShardUrl) }];
   }
@@ -66,34 +61,33 @@ document.addEventListener("DOMContentLoaded", async () => {
     "assignedEmail",
     "chatId",
     "preferredLang",
+    "eveningSlot",
     "assignedShardId",
-    "assignedShardUrl",
-    "customBackendUrl"
+    "assignedShardUrl"
   ]);
 
   if (saved.assignedEmail) document.getElementById("email").value = saved.assignedEmail;
   if (saved.chatId) document.getElementById("chatId").value = saved.chatId;
   if (saved.preferredLang) document.getElementById("lang").value = saved.preferredLang;
-  if (saved.customBackendUrl) document.getElementById("backendUrl").value = saved.customBackendUrl;
+  document.getElementById("eveningSlot").value = saved.eveningSlot || DEFAULT_EVENING_SLOT;
 
-  if (saved.assignedShardId && saved.assignedShardUrl) {
-    document.getElementById("shardBadge").textContent =
-      `Assigned Shard: ${saved.assignedShardId} (${saved.assignedShardUrl.replace(/^https?:\/\//, "")})`;
+  if (saved.assignedShardUrl) {
+    document.getElementById("accountBadge").textContent = "Account linked";
   }
 });
 
 document.getElementById("syncBtn").addEventListener("click", async () => {
   const btn = document.getElementById("syncBtn");
   const statusEl = document.getElementById("status");
-  const badgeEl = document.getElementById("shardBadge");
+  const badgeEl = document.getElementById("accountBadge");
 
   statusEl.style.color = "#333";
   statusEl.textContent = "Reading LeetCode cookies...";
 
-  const customUrl = cleanUrl(document.getElementById("backendUrl").value);
   const email = document.getElementById("email").value.trim().toLowerCase();
   const chatId = parseInt(document.getElementById("chatId").value.trim(), 10);
   const preferredLang = document.getElementById("lang").value;
+  const eveningSlot = document.getElementById("eveningSlot").value || DEFAULT_EVENING_SLOT;
 
   if (!email || Number.isNaN(chatId)) {
     statusEl.style.color = "#b71c1c";
@@ -113,19 +107,19 @@ document.getElementById("syncBtn").addEventListener("click", async () => {
 
   btn.disabled = true;
   try {
-    statusEl.textContent = "Finding best available shard...";
+    statusEl.textContent = "Connecting to StreekBat...";
     const saved = await chrome.storage.local.get(["assignedEmail", "assignedShardId", "assignedShardUrl"]);
-    const candidates = await buildCandidateShards(email, customUrl, saved);
+    const candidates = await buildCandidateShards(email, saved);
 
     if (candidates.length === 0) {
       statusEl.style.color = "#b71c1c";
-      statusEl.textContent = "All shards are currently at full capacity. Please wait for the next batch or self-host StreekBat.";
+      statusEl.textContent = "Slots are currently full. Please try again shortly.";
       return;
     }
 
-    let lastError = "No shard accepted the connection.";
+    let lastError = "Could not connect to StreekBat. Please try again.";
     for (const shard of candidates) {
-      statusEl.textContent = `Syncing encrypted session to ${shard.id}...`;
+      statusEl.textContent = "Connecting your LeetCode account...";
       try {
         const res = await fetch(`${shard.url}/connect`, {
           method: "POST",
@@ -136,6 +130,7 @@ document.getElementById("syncBtn").addEventListener("click", async () => {
             leetcode_session: sessCookie.value,
             csrf_token: csrfCookie.value,
             preferred_lang: preferredLang,
+            evening_slot: eveningSlot,
             auto_fallback_consent: true
           })
         });
@@ -143,30 +138,31 @@ document.getElementById("syncBtn").addEventListener("click", async () => {
 
         if (data.connected) {
           const finalShardId = data.shard_id || shard.id;
+          const finalSlot = data.evening_slot || eveningSlot;
           await chrome.storage.local.set({
             assignedEmail: email,
             chatId: String(chatId),
             preferredLang,
+            eveningSlot: finalSlot,
             assignedShardId: finalShardId,
-            assignedShardUrl: shard.url,
-            customBackendUrl: customUrl
+            assignedShardUrl: shard.url
           });
-          badgeEl.textContent = `Assigned Shard: ${finalShardId} (${shard.url.replace(/^https?:\/\//, "")})`;
+          badgeEl.textContent = "Account linked";
           statusEl.style.color = "#1b5e20";
-          statusEl.textContent = `Connected! LeetCode user: ${data.username} (${finalShardId})`;
+          statusEl.textContent = `Connected! LeetCode user: ${data.username}`;
           return;
         }
 
         if (data.shard_full) {
-          lastError = data.detail || `${shard.id} is full.`;
-          continue; // Automatically try next open shard
+          lastError = "Current batch is full. Please try again shortly.";
+          continue;
         }
 
         statusEl.style.color = "#b71c1c";
-        statusEl.textContent = "Sync failed: " + JSON.stringify(data.detail || data);
+        statusEl.textContent = "Connection failed: " + JSON.stringify(data.detail || data);
         return;
       } catch (err) {
-        lastError = `Network error on ${shard.id}: ${err.message}`;
+        lastError = "Connection error: " + err.message;
       }
     }
 
