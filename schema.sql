@@ -38,3 +38,26 @@ CREATE TABLE IF NOT EXISTS usage_metrics (
     updated_at TIMESTAMP DEFAULT NOW(),
     PRIMARY KEY (metric_date, metric_key)
 );
+
+CREATE TABLE IF NOT EXISTS daily_potd (
+    run_date DATE PRIMARY KEY,
+    question_id TEXT NOT NULL,
+    problem_slug TEXT NOT NULL,
+    problem_title TEXT NOT NULL,
+    difficulty TEXT,
+    content TEXT,
+    example_testcases TEXT,
+    snippets JSONB NOT NULL DEFAULT '{}'::jsonb,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS daily_potd_solutions (
+    run_date DATE NOT NULL REFERENCES daily_potd(run_date) ON DELETE CASCADE,
+    lang TEXT NOT NULL,
+    base_code TEXT NOT NULL,
+    verified BOOLEAN NOT NULL DEFAULT FALSE,
+    verdict TEXT,
+    review_summary TEXT,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (run_date, lang)
+);

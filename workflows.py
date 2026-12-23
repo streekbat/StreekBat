@@ -7,6 +7,17 @@ import inngest
 from dotenv import load_dotenv
 
 from crypto import decrypt_text
+from code_tweaker import tweak_solution
+from potd_factory import (
+    FACTORY_LANGS,
+    fetch_and_cache_potd,
+    generate_initial_candidate,
+    get_cached_potd_solution,
+    get_verified_solution,
+    repair_candidate_once,
+    save_factory_solution,
+    verify_candidate_once,
+)
 from db import (
     ensure_daily_run,
     get_capacity_snapshot,
@@ -789,23 +800,42 @@ async def rescue_user(ctx: inngest.Context) -> dict:
                 cur.execute("UPDATE users SET session_valid=FALSE, updated_at=NOW() WHERE id=%s", (user_id,))
             return out
 
-    # Step B: Initial styled solution
-    def _solve_initial():
-        increment_metric("llm_calls")
-        return generate_styled_solution(
-            title=ctx_data["title"],
-            problem_html=ctx_data["content"],
-            starter_code=ctx_data["starter"],
-            lang=ctx_data["lang"],
-            style_notes=ctx_data["style_notes"],
+    # Step B: Cache-first verified POTD + deterministic tweaker (fallback to per-user LLM)
+    def _load_cached_and_tweak():
+        _, cached_sol = get_cached_potd_solution(ctx_data["run_date"], ctx_data["lang"])
+        if not cached_sol or not cached_sol.get("base_code"):
+            return {"hit": False}
+        tweaked = tweak_solution(
+            cached_sol["base_code"],
+            ctx_data["lang"],
+            str(ctx_data["user_id"]),
+            ctx_data["run_date"],
         )
+        return {"hit": True, "code": tweaked}
 
-    code = await ctx.step.run("generate-solution", _solve_initial)
+    cached_res = await ctx.step.run("load-cached-potd", _load_cached_and_tweak)
+    used_cache = bool(cached_res.get("hit"))
+
+    if used_cache:
+        code = cached_res["code"]
+    else:
+        def _solve_initial():
+            increment_metric("llm_calls")
+            return generate_styled_solution(
+                title=ctx_data["title"],
+                problem_html=ctx_data["content"],
+                starter_code=ctx_data["starter"],
+                lang=ctx_data["lang"],
+                style_notes=ctx_data["style_notes"],
+            )
+
+        code = await ctx.step.run("generate-solution", _solve_initial)
+
     res = None
     ran_sample = False
 
-    # Step C: Pre-submit Run Code check + max 1 sample repair (protects /submit/)
-    if not is_dry_run() and ctx_data.get("example_testcases"):
+    # Step C: Pre-submit Run Code check + max 1 sample repair (skipped when using factory-verified cache)
+    if not used_cache and not is_dry_run() and ctx_data.get("example_testcases"):
         ran_sample = True
         run1 = await ctx.step.run("run-code-1", lambda: _run_sample(code))
         if run1.get("auth_expired"):
@@ -1050,7 +1080,78 @@ async def capacity_guardrail_monitor(ctx: inngest.Context) -> dict:
     return snapshot
 
 
+@inngest_client.create_function(
+    fn_id="potd-factory-daily",
+    trigger=inngest.TriggerCron(cron="TZ=Asia/Kolkata 45 5 * * *"),
+    retries=2,
+    on_failure=notify_admin_failure,
+)
+async def potd_factory_daily(ctx: inngest.Context) -> dict:
+    increment_metric("job_runs")
+    potd = await ctx.step.run("fetch-and-cache-potd", fetch_and_cache_potd)
+    results = {}
+    ran_live_check = False
+
+    for lang in FACTORY_LANGS:
+        cached = await ctx.step.run(
+            f"check-cached-{lang}",
+            lambda l=lang: get_verified_solution(potd["run_date"], l),
+        )
+        if cached:
+            results[lang] = {"verified": True, "cached": True, "verdict": cached.get("verdict")}
+            continue
+
+        if ran_live_check:
+            await ctx.step.sleep(f"inter-lang-cooldown-{lang}", timedelta(seconds=15))
+
+        cand = await ctx.step.run(
+            f"generate-{lang}",
+            lambda l=lang: generate_initial_candidate(potd, l),
+        )
+        if not cand.get("ok"):
+            results[lang] = {"verified": False, "verdict": cand.get("error")}
+            continue
+
+        code = cand["code"]
+        starter = cand["starter_code"]
+        verified = False
+        verdict = "Unverified"
+
+        for attempt in range(1, 4):
+            ran_live_check = True
+            v = await ctx.step.run(
+                f"verify-{lang}-{attempt}",
+                lambda l=lang, c=code: verify_candidate_once(potd, l, c),
+            )
+            verdict = v.get("verdict") or "Sample Failed"
+            if v.get("passed"):
+                verified = True
+                break
+            if v.get("rate_limited") or v.get("auth_expired") or attempt >= 3:
+                break
+
+            fb = v.get("feedback") or ""
+            code = await ctx.step.run(
+                f"repair-{lang}-{attempt}",
+                lambda l=lang, s=starter, prev=code, vd=verdict, feedback=fb: repair_candidate_once(
+                    potd, l, s, prev, vd, feedback
+                ),
+            )
+            await ctx.step.sleep(
+                f"cooldown-{lang}-{attempt}",
+                timedelta(seconds=random.randint(20, 35)),
+            )
+
+        results[lang] = await ctx.step.run(
+            f"save-{lang}",
+            lambda l=lang, c=code, ok=verified, vd=verdict: save_factory_solution(potd, l, c, ok, vd),
+        )
+
+    return {"run_date": potd["run_date"], "slug": potd["problem_slug"], "results": results}
+
+
 ALL_FUNCTIONS = [
+    potd_factory_daily,
     health_check_dispatch,
     health_check_user,
     cron_stage_remind,
