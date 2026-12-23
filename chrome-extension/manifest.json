@@ -1,12 +1,14 @@
 {
   "manifest_version": 3,
   "name": "StreekBat Connector",
-  "version": "1.0.1",
+  "version": "1.1.0",
   "description": "1-click sync for your LeetCode session cookie with StreekBat.",
   "permissions": ["cookies", "storage"],
   "host_permissions": [
     "https://leetcode.com/*",
     "https://*.leetcode.com/*",
+    "https://streekbat.github.io/*",
+    "https://raw.githubusercontent.com/*",
     "https://streek-bat-pi.vercel.app/*",
     "https://*.vercel.app/*"
   ],

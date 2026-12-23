@@ -50,13 +50,39 @@ class ConnectPayload(BaseModel):
     auto_fallback_consent: bool = True
 
 
+SHARD_ID = os.getenv("SHARD_ID", "shard-1").strip()
+MAX_USERS_PER_SHARD = int(os.getenv("MAX_USERS_PER_SHARD", "100"))
+
+
+def _count_users(cur) -> int:
+    cur.execute("SELECT COUNT(*) AS cnt FROM users")
+    row = cur.fetchone()
+    if not row:
+        return 0
+    return int(row["cnt"] if isinstance(row, dict) else row[0])
+
+
 @app.get("/health")
 def health_ping():
     return {
         "status": "ok",
+        "shard_id": SHARD_ID,
         "dry_run": is_dry_run(),
         "ist_date": str(today_ist()),
         "utc_date": str(today_utc()),
+    }
+
+
+@app.get("/capacity")
+def public_capacity():
+    with get_db() as conn, conn.cursor() as cur:
+        used = _count_users(cur)
+    return {
+        "shard_id": SHARD_ID,
+        "active_users": used,
+        "max_users": MAX_USERS_PER_SHARD,
+        "available_slots": max(0, MAX_USERS_PER_SHARD - used),
+        "accepting_new": used < MAX_USERS_PER_SHARD,
     }
 
 
@@ -70,6 +96,18 @@ def connect_user(data: ConnectPayload):
     enc_csrf = encrypt_text(data.csrf_token)
 
     with get_db() as conn, conn.cursor() as cur:
+        cur.execute("SELECT 1 FROM users WHERE email = %s LIMIT 1", (data.email,))
+        is_existing = cur.fetchone() is not None
+        if not is_existing:
+            used = _count_users(cur)
+            if used >= MAX_USERS_PER_SHARD:
+                return {
+                    "connected": False,
+                    "shard_full": True,
+                    "shard_id": SHARD_ID,
+                    "detail": f"Shard {SHARD_ID} is full ({used}/{MAX_USERS_PER_SHARD}).",
+                }
+
         cur.execute(
             """
             INSERT INTO users (
@@ -100,7 +138,7 @@ def connect_user(data: ConnectPayload):
             ),
         )
 
-    return {"connected": True, "username": health["username"]}
+    return {"connected": True, "username": health["username"], "shard_id": SHARD_ID}
 
 
 @app.post("/telegram/webhook")

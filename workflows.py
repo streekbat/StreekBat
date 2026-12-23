@@ -153,6 +153,35 @@ async def notify_admin_failure(ctx: inngest.Context) -> None:
 # ---------------------------------------------------------------------------
 # 1. HEALTH CHECK (10:00 AM & 5:00 PM IST) — Fan-out per user
 # ---------------------------------------------------------------------------
+STAGGER_WAVE_SIZE = int(os.getenv("STAGGER_WAVE_SIZE", "20"))
+STAGGER_SLOT_MINUTES = int(os.getenv("STAGGER_SLOT_MINUTES", "25"))
+MAX_DAILY_EMAILS = int(os.getenv("MAX_DAILY_EMAILS", "180"))
+
+
+async def _fan_out_staggered(
+    ctx: inngest.Context,
+    step_prefix: str,
+    events: list[inngest.Event],
+    window_minutes: int = STAGGER_SLOT_MINUTES,
+    wave_size: int = STAGGER_WAVE_SIZE,
+) -> int:
+    if not events:
+        return 0
+
+    size = max(1, wave_size)
+    waves = [events[i : i + size] for i in range(0, len(events), size)]
+    if len(waves) == 1 or window_minutes <= 0:
+        await ctx.step.send_event(f"{step_prefix}-w0", waves[0])
+        return len(events)
+
+    gap_seconds = 2 if is_dry_run() else max(30, int((window_minutes * 60) / (len(waves) - 1)))
+    for idx, batch in enumerate(waves):
+        if idx > 0:
+            await ctx.step.sleep(f"{step_prefix}-sleep-{idx}", timedelta(seconds=gap_seconds))
+        await ctx.step.send_event(f"{step_prefix}-w{idx}", batch)
+    return len(events)
+
+
 @inngest_client.create_function(
     fn_id="health-check-dispatch",
     trigger=inngest.TriggerCron(cron="TZ=Asia/Kolkata 0 10,17 * * *"),
@@ -168,7 +197,7 @@ async def health_check_dispatch(ctx: inngest.Context) -> dict:
     increment_metric("job_runs")
     if user_ids:
         events = [inngest.Event(name="streekbat/health.user", data={"user_id": uid}) for uid in user_ids]
-        await ctx.step.send_event("fan-out-health", events)
+        await _fan_out_staggered(ctx, "fan-out-health", events, window_minutes=STAGGER_SLOT_MINUTES)
     return {"dispatched": len(user_ids)}
 
 
@@ -299,12 +328,24 @@ async def _dispatch_stage(ctx: inngest.Context, stage: str) -> dict:
 
     user_ids = await ctx.step.run("load-active-users", _load_ids)
     increment_metric("job_runs")
+    slot_windows = {
+        "remind": STAGGER_SLOT_MINUTES,
+        "busy_check": STAGGER_SLOT_MINUTES,
+        "auto_rescue": STAGGER_SLOT_MINUTES,
+        "verify_retry": min(15, STAGGER_SLOT_MINUTES),
+        "final_audit": 0,
+    }
     if user_ids:
         events = [
             inngest.Event(name="streekbat/stage.user", data={"user_id": uid, "stage": stage})
             for uid in user_ids
         ]
-        await ctx.step.send_event(f"fan-out-{stage}", events)
+        await _fan_out_staggered(
+            ctx,
+            f"fan-out-{stage}",
+            events,
+            window_minutes=slot_windows.get(stage, STAGGER_SLOT_MINUTES),
+        )
     return {"stage": stage, "dispatched": len(user_ids)}
 
 
@@ -980,26 +1021,56 @@ async def rescue_user(ctx: inngest.Context) -> dict:
 async def morning_email_dispatch(ctx: inngest.Context) -> dict:
     def _load_runs():
         yesterday = today_utc() - timedelta(days=1)
+        ist_day = today_ist()
         with get_db() as conn, conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT COUNT(*) AS cnt
+                FROM daily_runs
+                WHERE emailed_at IS NOT NULL
+                  AND (emailed_at AT TIME ZONE 'Asia/Kolkata')::date = %s
+                """,
+                (ist_day,),
+            )
+            cnt_row = cur.fetchone()
+            sent_today = int(cnt_row["cnt"] if isinstance(cnt_row, dict) else cnt_row[0]) if cnt_row else 0
+
             cur.execute(
                 """
                 SELECT dr.id AS run_id, dr.user_id
                 FROM daily_runs dr
                 WHERE dr.run_date = %s AND dr.status = 'RESCUED' AND dr.emailed_at IS NULL
+                ORDER BY dr.id ASC
                 """,
                 (yesterday,),
             )
-            return [dict(r) for r in cur.fetchall()]
+            rows = [dict(r) for r in cur.fetchall()]
+            return {"sent_today": sent_today, "rows": rows}
 
-    rows = await ctx.step.run("load-unsent-runs", _load_runs)
+    data = await ctx.step.run("load-unsent-runs", _load_runs)
     increment_metric("job_runs")
-    if rows:
+    rows = data["rows"]
+    remaining = max(0, MAX_DAILY_EMAILS - data["sent_today"])
+    to_send = rows[:remaining]
+    deferred = len(rows) - len(to_send)
+
+    if to_send:
         events = [
             inngest.Event(name="streekbat/email.user", data={"run_id": r["run_id"], "user_id": r["user_id"]})
-            for r in rows
+            for r in to_send
         ]
-        await ctx.step.send_event("fan-out-emails", events)
-    return {"dispatched": len(rows)}
+        await _fan_out_staggered(ctx, "fan-out-emails", events, window_minutes=STAGGER_SLOT_MINUTES)
+
+    if deferred > 0:
+        await ctx.step.run(
+            "alert-email-cap",
+            lambda: send_admin_alert(
+                f"[StreekBat] Daily email buffer cap reached ({MAX_DAILY_EMAILS}/day). "
+                f"Dispatched {len(to_send)}, deferred {deferred} audit emails."
+            ),
+        )
+
+    return {"dispatched": len(to_send), "deferred": deferred, "daily_cap": MAX_DAILY_EMAILS}
 
 
 @inngest_client.create_function(
@@ -1017,7 +1088,7 @@ async def morning_email_user(ctx: inngest.Context) -> dict:
         with get_db() as conn, conn.cursor() as cur:
             cur.execute(
                 """
-                SELECT dr.*, u.email, u.leetcode_username
+                SELECT dr.*, u.email, u.leetcode_username, u.preferred_lang
                 FROM daily_runs dr
                 JOIN users u ON u.id = dr.user_id
                 WHERE dr.id = %s AND dr.emailed_at IS NULL
@@ -1025,9 +1096,14 @@ async def morning_email_user(ctx: inngest.Context) -> dict:
                 (run_id,),
             )
             row = cur.fetchone()
-            if not row:
-                return None
-            return json.loads(json.dumps(dict(row), default=str))
+        if not row:
+            return None
+        data = json.loads(json.dumps(dict(row), default=str))
+        _, cached_sol = get_cached_potd_solution(
+            data["run_date"], data.get("preferred_lang") or "python3"
+        )
+        data["review_summary"] = (cached_sol or {}).get("review_summary") or ""
+        return data
 
     row = await ctx.step.run("load-run", _load)
     if not row:
@@ -1044,6 +1120,7 @@ async def morning_email_user(ctx: inngest.Context) -> dict:
             runtime=row["runtime"] or "-",
             memory=row["memory"] or "-",
             submitted_code=row["submitted_code"] or "",
+            review_summary=row.get("review_summary") or "",
         )
         if not ok:
             raise RuntimeError(f"Email delivery failed for {row['email']}")

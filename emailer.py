@@ -82,11 +82,21 @@ async def send_audit_email(
     runtime: str,
     memory: str,
     submitted_code: str,
+    review_summary: str = "",
 ) -> bool:
     if not to_email:
         return False
 
     escaped_code = html.escape(submitted_code or "")
+    review_html = ""
+    if (review_summary or "").strip():
+        escaped_review = html.escape(review_summary.strip()).replace("\n", "<br>")
+        review_html = (
+            '\n      <h3>Quick Study Notes</h3>\n'
+            '      <div style="background:#f0f7ff; border-left:4px solid #1a73e8; '
+            'padding:12px; border-radius:4px; line-height:1.5; margin-bottom:16px;">'
+            f'{escaped_review}</div>'
+        )
     problem_url = f"https://leetcode.com/problems/{problem_slug}/"
     subject = f"Streak Saved: {problem_title} ({verdict})"
 
@@ -100,6 +110,7 @@ async def send_audit_email(
         <li><strong>Reason:</strong> {html.escape(reason)}</li>
         <li><strong>Verdict:</strong> {html.escape(verdict or 'N/A')} ({html.escape(runtime or '-')}, {html.escape(memory or '-')})</li>
       </ul>
+{review_html}
       <h3>Submitted Code (Please review)</h3>
       <pre style="background:#f5f5f5; padding:12px; border-radius:6px; overflow-x:auto;"><code>{escaped_code}</code></pre>
       <p style="font-size:13px; color:#555;">

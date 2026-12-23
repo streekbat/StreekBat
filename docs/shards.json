@@ -1,0 +1,12 @@
+{
+  "version": 1,
+  "updated_at": "2026-12-23",
+  "shards": [
+    {
+      "id": "shard-1",
+      "url": "https://streek-bat-pi.vercel.app",
+      "max_users": 100,
+      "active": true
+    }
+  ]
+}
