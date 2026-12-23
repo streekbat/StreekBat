@@ -7,3 +7,4 @@ psycopg2-binary
 groq
 httpx
 inngest>=0.5.0
+requests
