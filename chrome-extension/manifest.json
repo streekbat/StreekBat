@@ -7,8 +7,8 @@
   "host_permissions": [
     "https://leetcode.com/*",
     "https://*.leetcode.com/*",
-    "https://streekbat.onrender.com/*",
-    "https://*.onrender.com/*"
+    "https://streek-bat-pi.vercel.app/*",
+    "https://*.vercel.app/*"
   ],
   "action": {
     "default_popup": "popup.html"
