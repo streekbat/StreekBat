@@ -36,17 +36,17 @@ def maybe_update_refreshed_cookies(conn, user_id: int, new_sess: str | None, new
     with conn.cursor() as cur:
         if new_sess and new_csrf:
             cur.execute(
-                "UPDATE users SET enc_session=%s, enc_csrf=%s, session_synced_at=NOW(), updated_at=NOW() WHERE id=%s",
+                "UPDATE users SET enc_session=%s, enc_csrf=%s, session_valid=TRUE, expiry_alert_stage=0, session_synced_at=NOW(), updated_at=NOW() WHERE id=%s",
                 (encrypt_text(new_sess), encrypt_text(new_csrf), user_id),
             )
         elif new_sess:
             cur.execute(
-                "UPDATE users SET enc_session=%s, session_synced_at=NOW(), updated_at=NOW() WHERE id=%s",
+                "UPDATE users SET enc_session=%s, session_valid=TRUE, expiry_alert_stage=0, session_synced_at=NOW(), updated_at=NOW() WHERE id=%s",
                 (encrypt_text(new_sess), user_id),
             )
         elif new_csrf:
             cur.execute(
-                "UPDATE users SET enc_csrf=%s, session_synced_at=NOW(), updated_at=NOW() WHERE id=%s",
+                "UPDATE users SET enc_csrf=%s, session_valid=TRUE, expiry_alert_stage=0, session_synced_at=NOW(), updated_at=NOW() WHERE id=%s",
                 (encrypt_text(new_csrf), user_id),
             )
 

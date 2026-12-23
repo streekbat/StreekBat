@@ -14,8 +14,11 @@ from potd_factory import (
     generate_initial_candidate,
     get_cached_potd_solution,
     get_verified_solution,
+    normalize_lang,
+    promote_accepted_solution,
     repair_candidate_once,
     save_factory_solution,
+    try_fetch_public_solution,
     verify_candidate_once,
 )
 from db import (
@@ -225,7 +228,7 @@ async def health_check_dispatch(ctx: inngest.Context) -> dict:
     def _load_ids():
         increment_metric("job_runs")
         with get_db() as conn, conn.cursor() as cur:
-            cur.execute("SELECT id FROM users")
+            cur.execute("SELECT id FROM users WHERE session_valid = TRUE")
             return [r["id"] for r in cur.fetchall()]
 
     user_ids = await ctx.step.run("load-user-ids", _load_ids)
@@ -252,19 +255,34 @@ async def health_check_user(ctx: inngest.Context) -> dict:
             u = cur.fetchone()
             if not u:
                 return {"status": "missing"}
+            if not u.get("session_valid"):
+                return {"status": "already_expired"}
             h = check_session_health(decrypt_text(u["enc_session"]), decrypt_text(u["enc_csrf"]))
             if h.get("ok") and h.get("is_signed_in"):
                 maybe_update_refreshed_cookies(conn, u["id"], h.get("refreshed_session"), h.get("refreshed_csrf"))
                 return {"status": "valid", "chat_id": u["telegram_chat_id"]}
-            cur.execute("UPDATE users SET session_valid=FALSE, updated_at=NOW() WHERE id=%s", (u["id"],))
+            if not h.get("ok") and not h.get("auth_expired"):
+                return {"status": "transient_error", "error": h.get("error")}
+            prev_stage = int(u.get("expiry_alert_stage") or 0)
+            cur.execute(
+                """
+                UPDATE users
+                SET session_valid=FALSE,
+                    expiry_alert_stage=GREATEST(COALESCE(expiry_alert_stage, 0), 1),
+                    updated_at=NOW()
+                WHERE id=%s
+                """,
+                (u["id"],),
+            )
             return {
                 "status": "expired",
+                "should_notify": prev_stage < 1,
                 "chat_id": u["telegram_chat_id"],
                 "username": u["leetcode_username"],
             }
 
     res = await ctx.step.run("check-session", _check)
-    if res["status"] == "expired" and res.get("chat_id"):
+    if res["status"] == "expired" and res.get("should_notify") and res.get("chat_id"):
         await ctx.step.run(
             "notify-expired",
             lambda: send_telegram(
@@ -410,14 +428,15 @@ async def cron_stage_final_audit(ctx: inngest.Context) -> dict:
         rdate = today_utc()
         ist_today = today_ist()
         with get_db() as conn, conn.cursor() as cur:
-            # Includes session_valid=FALSE so early-expired cookies never slip past 11:55 PM silently
+            # Active users + same-night expired users (stage < 2); stops infinite nightly loops
             cur.execute(
                 """
                 SELECT DISTINCT u.id
                 FROM users u
                 LEFT JOIN daily_runs dr
                   ON dr.user_id = u.id AND dr.run_date = %s
-                WHERE (u.auto_fallback_consent = TRUE OR (u.vacation_until IS NOT NULL AND u.vacation_until >= %s))
+                WHERE (u.session_valid = TRUE OR COALESCE(u.expiry_alert_stage, 0) < 2)
+                  AND (u.auto_fallback_consent = TRUE OR (u.vacation_until IS NOT NULL AND u.vacation_until >= %s))
                   AND (dr.status IS NULL OR dr.status NOT IN ('ALREADY_SOLVED', 'RESCUED', 'USER_DECLINED'))
                 """,
                 (rdate, ist_today),
@@ -452,7 +471,10 @@ async def process_stage_user(ctx: inngest.Context) -> dict:
         increment_metric("job_runs")
         with get_db() as conn, conn.cursor() as cur:
             if stage == "final_audit":
-                cur.execute("SELECT * FROM users WHERE id=%s", (user_id,))
+                cur.execute(
+                    "SELECT * FROM users WHERE id=%s AND (session_valid=TRUE OR COALESCE(expiry_alert_stage, 0) < 2)",
+                    (user_id,),
+                )
             else:
                 cur.execute("SELECT * FROM users WHERE id=%s AND session_valid=TRUE", (user_id,))
             u = cur.fetchone()
@@ -501,12 +523,19 @@ async def process_stage_user(ctx: inngest.Context) -> dict:
             if run["status"] == "USER_DECLINED":
                 return {"action": "skip", "reason": "USER_DECLINED"}
 
-            # Detect dead cookie immediately instead of running doomed rescues
+            # Detect dead cookie and advance one-way alert stage (0 -> 1 evening, -> 2 final_audit)
             if not daily.get("is_signed_in") or not u.get("session_valid"):
-                if u.get("session_valid"):
-                    cur.execute("UPDATE users SET session_valid=FALSE, updated_at=NOW() WHERE id=%s", (u["id"],))
+                prev_stage = int(u.get("expiry_alert_stage") or 0)
+                next_stage = 2 if stage == "final_audit" else max(prev_stage, 1)
+                should_notify = prev_stage < (2 if stage == "final_audit" else 1)
+                if u.get("session_valid") or prev_stage != next_stage:
+                    cur.execute(
+                        "UPDATE users SET session_valid=FALSE, expiry_alert_stage=%s, updated_at=NOW() WHERE id=%s",
+                        (next_stage, u["id"]),
+                    )
                 return {
                     "action": "session_expired",
+                    "should_notify": should_notify,
                     "chat_id": u["telegram_chat_id"],
                     "username": u["leetcode_username"],
                     "email": u["email"],
@@ -603,10 +632,11 @@ async def process_stage_user(ctx: inngest.Context) -> dict:
                 ),
             )
     elif act == "session_expired":
-        if decision.get("chat_id"):
+        if decision.get("should_notify") and decision.get("chat_id"):
             msg = (
                 f"Urgent (11:55 PM): Aapka LeetCode session expired hai aur aaj ka POTD ({decision['title']}) abhi unsolved hai. "
-                f"5:30 AM IST se pehle manually solve kar lijiye ya extension se session refresh kijiye!"
+                f"5:30 AM IST se pehle manually solve kar lijiye ya extension se session refresh kijiye. "
+                f"(Jab tak refresh nahi karenge, aage alerts paused rahenge.)"
                 if stage == "final_audit"
                 else "Alert: Aapka LeetCode session expire ho gaya hai. Chrome extension se refresh kar lijiye warna streak rescue nahi ho payega."
             )
@@ -614,43 +644,6 @@ async def process_stage_user(ctx: inngest.Context) -> dict:
                 "notify-expired-stage",
                 lambda: send_telegram(decision["chat_id"], msg),
             )
-        if stage == "final_audit":
-            await ctx.step.run(
-                "escalate-expired-admin-tg",
-                lambda: send_admin_alert(
-                    (
-                        f"[CRITICAL 11:55 PM AUDIT] Session Expired & POTD Unsolved!\n"
-                        f"User: {decision['username']} ({decision['email']})\n"
-                        f"Challenge Date (UTC): {decision['run_date']}\n"
-                        f"Problem: {decision['title']}\n\n"
-                        f"Window stays open until 5:30 AM IST. Reach out to user or mark solved below."
-                    ),
-                    buttons=[
-                        [
-                            {"text": "Retry Bot", "callback_data": f"admin_retry:{user_id}"},
-                            {"text": "Mark Manually Solved", "callback_data": f"admin_done:{user_id}"},
-                        ]
-                    ],
-                ),
-            )
-
-            async def _send_expired_audit_email():
-                ok = await send_admin_escalation_email(
-                    alert_title="CRITICAL 11:55 PM Audit — Session Expired & Unsolved",
-                    username=decision["username"],
-                    user_email=decision.get("email", ""),
-                    problem_title=decision.get("title", ""),
-                    problem_slug=decision.get("slug", ""),
-                    run_date=decision.get("run_date", ""),
-                    last_status="SESSION_EXPIRED",
-                    last_verdict="Cookie invalid at 11:55 PM",
-                    details="User session expired before 11:55 PM final audit and public profile shows POTD still unsolved.",
-                )
-                if ok:
-                    increment_metric("emails_sent")
-                return {"email_sent": ok}
-
-            await ctx.step.run("escalate-expired-email", _send_expired_audit_email)
     elif act == "remind":
         await ctx.step.run(
             "send-remind",
@@ -809,18 +802,34 @@ async def rescue_user(ctx: inngest.Context) -> dict:
                 return {"skip": True, "reason": "ALREADY_SOLVED"}
 
             if not daily.get("is_signed_in"):
-                cur.execute("UPDATE users SET session_valid=FALSE, updated_at=NOW() WHERE id=%s", (u["id"],))
+                prev_stage = int(u.get("expiry_alert_stage") or 0)
+                cur.execute(
+                    """
+                    UPDATE users
+                    SET session_valid=FALSE,
+                        expiry_alert_stage=GREATEST(COALESCE(expiry_alert_stage, 0), 1),
+                        updated_at=NOW()
+                    WHERE id=%s
+                    """,
+                    (u["id"],),
+                )
                 return {
                     "skip": True,
                     "reason": "SESSION_EXPIRED",
+                    "should_notify": prev_stage < 1,
                     "chat_id": u["telegram_chat_id"],
                 }
 
             if not force and run["status"] == "USER_DECLINED":
                 return {"skip": True, "reason": "USER_DECLINED"}
 
-            lang = u.get("preferred_lang") or "python3"
-            starter = daily["snippets"].get(lang) or daily["snippets"].get("python3", "")
+            req_lang = normalize_lang(u.get("preferred_lang") or "python3")
+            if req_lang in daily["snippets"]:
+                lang = req_lang
+                starter = daily["snippets"][req_lang]
+            else:
+                lang = "python3"
+                starter = daily["snippets"].get("python3", "")
             return {
                 "skip": False,
                 "user_id": u["id"],
@@ -833,6 +842,7 @@ async def rescue_user(ctx: inngest.Context) -> dict:
                 "slug": daily["slug"],
                 "title": daily["title"],
                 "question_id": daily["question_id"],
+                "question_frontend_id": str(daily.get("question_frontend_id") or daily["question_id"]),
                 "content": daily["content"],
                 "example_testcases": daily.get("example_testcases") or "",
                 "starter": starter,
@@ -840,7 +850,7 @@ async def rescue_user(ctx: inngest.Context) -> dict:
 
     ctx_data = await ctx.step.run("fetch-problem", _fetch)
     if ctx_data.get("skip"):
-        if ctx_data["reason"] == "SESSION_EXPIRED" and ctx_data.get("chat_id"):
+        if ctx_data["reason"] == "SESSION_EXPIRED" and ctx_data.get("should_notify", True) and ctx_data.get("chat_id"):
             await ctx.step.run(
                 "notify-session-expired",
                 lambda: send_telegram(
@@ -872,7 +882,10 @@ async def rescue_user(ctx: inngest.Context) -> dict:
             )
             maybe_update_refreshed_cookies(conn, user_id, out.get("refreshed_session"), out.get("refreshed_csrf"))
             if out.get("auth_expired"):
-                cur.execute("UPDATE users SET session_valid=FALSE, updated_at=NOW() WHERE id=%s", (user_id,))
+                cur.execute(
+                    "UPDATE users SET session_valid=FALSE, expiry_alert_stage=GREATEST(COALESCE(expiry_alert_stage, 0), 1), updated_at=NOW() WHERE id=%s",
+                    (user_id,),
+                )
             return out
 
     def _submit_code(candidate_code: str) -> dict:
@@ -891,10 +904,13 @@ async def rescue_user(ctx: inngest.Context) -> dict:
             )
             maybe_update_refreshed_cookies(conn, user_id, out.get("refreshed_session"), out.get("refreshed_csrf"))
             if out.get("auth_expired"):
-                cur.execute("UPDATE users SET session_valid=FALSE, updated_at=NOW() WHERE id=%s", (user_id,))
+                cur.execute(
+                    "UPDATE users SET session_valid=FALSE, expiry_alert_stage=GREATEST(COALESCE(expiry_alert_stage, 0), 1), updated_at=NOW() WHERE id=%s",
+                    (user_id,),
+                )
             return out
 
-    # Step B: Cache-first verified POTD + deterministic tweaker (fallback to per-user LLM)
+    # Step B: Cache-first verified POTD -> public repo on miss -> per-user LLM fallback
     def _load_cached_and_tweak():
         _, cached_sol = get_cached_potd_solution(ctx_data["run_date"], ctx_data["lang"])
         if not cached_sol or not cached_sol.get("base_code"):
@@ -909,27 +925,58 @@ async def rescue_user(ctx: inngest.Context) -> dict:
 
     cached_res = await ctx.step.run("load-cached-potd", _load_cached_and_tweak)
     used_cache = bool(cached_res.get("hit"))
+    skip_sample_check = used_cache
+    raw_base_code = ""
+    promote_source = "canary_writeback"
+    repaired_after_submit = False
 
     if used_cache:
         code = cached_res["code"]
     else:
-        def _solve_initial():
-            increment_metric("llm_calls")
-            return generate_styled_solution(
-                title=ctx_data["title"],
-                problem_html=ctx_data["content"],
-                starter_code=ctx_data["starter"],
-                lang=ctx_data["lang"],
-                style_notes=ctx_data["style_notes"],
-            )
+        def _try_public_on_miss():
+            if normalize_lang(ctx_data["lang"]) not in FACTORY_LANGS:
+                return {"hit": False}
+            pub_potd = {
+                "question_frontend_id": ctx_data.get("question_frontend_id") or "",
+                "problem_title": ctx_data["title"],
+                "problem_slug": ctx_data["slug"],
+                "snippets": {normalize_lang(ctx_data["lang"]): ctx_data["starter"]},
+            }
+            pub = try_fetch_public_solution(pub_potd, ctx_data["lang"])
+            if pub.get("hit") and pub.get("source") in ("doocs", "walkccc"):
+                tweaked = tweak_solution(
+                    pub["code"],
+                    ctx_data["lang"],
+                    str(ctx_data["user_id"]),
+                    ctx_data["run_date"],
+                )
+                return {"hit": True, "code": tweaked, "raw_code": pub["code"], "source": pub["source"]}
+            return {"hit": False}
 
-        code = await ctx.step.run("generate-solution", _solve_initial)
+        pub_res = await ctx.step.run("fetch-public-on-miss", _try_public_on_miss)
+        if pub_res.get("hit"):
+            code = pub_res["code"]
+            raw_base_code = pub_res["raw_code"]
+            promote_source = pub_res["source"]
+            skip_sample_check = True
+        else:
+            def _solve_initial():
+                increment_metric("llm_calls")
+                return generate_styled_solution(
+                    title=ctx_data["title"],
+                    problem_html=ctx_data["content"],
+                    starter_code=ctx_data["starter"],
+                    lang=ctx_data["lang"],
+                    style_notes=ctx_data["style_notes"],
+                )
+
+            code = await ctx.step.run("generate-solution", _solve_initial)
 
     res = None
     ran_sample = False
 
-    # Step C: Pre-submit Run Code check + max 1 sample repair (skipped when using factory-verified cache)
-    if not used_cache and not is_dry_run() and ctx_data.get("example_testcases"):
+    # Step C: Pre-submit Run Code check + max 1 sample repair (skipped when using verified cache/public repo)
+    if not skip_sample_check and not is_dry_run() and ctx_data.get("example_testcases"):
         ran_sample = True
         run1 = await ctx.step.run("run-code-1", lambda: _run_sample(code))
         if run1.get("auth_expired"):
@@ -1005,6 +1052,9 @@ async def rescue_user(ctx: inngest.Context) -> dict:
                 )
 
             code = await ctx.step.run("repair-after-submit-1", _repair_submit)
+            repaired_after_submit = True
+            raw_base_code = ""
+            promote_source = "canary_writeback"
             await ctx.step.sleep("cooldown-submit-2", timedelta(seconds=random.randint(35, 55)))
             res = await ctx.step.run("submit-and-poll-2", lambda: _submit_code(code))
 
@@ -1018,14 +1068,39 @@ async def rescue_user(ctx: inngest.Context) -> dict:
             cur.execute(
                 """
                 UPDATE daily_runs
-                SET status=%s, reason=%s, submitted_code=%s, verdict=%s, runtime=%s, memory=%s, updated_at=NOW()
+                SET status=%s, reason=%s, submitted_code=%s, submitted_lang=%s, verdict=%s, runtime=%s, memory=%s, updated_at=NOW()
                 WHERE user_id=%s AND run_date=%s
                 """,
-                (status, reason, code, verdict, res.get("runtime"), res.get("memory"), user_id, rdate),
+                (status, reason, code, ctx_data["lang"], verdict, res.get("runtime"), res.get("memory"), user_id, rdate),
             )
         return {"status": status, "verdict": verdict}
 
     saved = await ctx.step.run("save-result", _save)
+
+    # Step E2 (Tier 4 Canary Write-Back): Promote proven hidden-testcase Accepted solution for remaining users
+    if (
+        not is_dry_run()
+        and saved["status"] == "RESCUED"
+        and saved["verdict"] == "Accepted"
+        and (not used_cache or repaired_after_submit)
+        and normalize_lang(ctx_data["lang"]) in FACTORY_LANGS
+    ):
+        code_to_promote = raw_base_code or code
+
+        def _promote():
+            try:
+                return promote_accepted_solution(
+                    run_date=ctx_data["run_date"],
+                    lang=ctx_data["lang"],
+                    code=code_to_promote,
+                    problem_title=ctx_data["title"],
+                    problem_html=ctx_data["content"],
+                    source=promote_source,
+                )
+            except Exception as err:
+                return {"promoted": False, "error": str(err)}
+
+        await ctx.step.run("canary-promote-solution", _promote)
 
     # Step F: Notify user — and alert Admin immediately on FAILED verdict
     async def _notify():
@@ -1089,14 +1164,17 @@ async def morning_email_dispatch(ctx: inngest.Context) -> dict:
             cnt_row = cur.fetchone()
             sent_today = int(cnt_row["cnt"] if isinstance(cnt_row, dict) else cnt_row[0]) if cnt_row else 0
 
+            oldest_backlog = yesterday - timedelta(days=7)
             cur.execute(
                 """
                 SELECT dr.id AS run_id, dr.user_id
                 FROM daily_runs dr
-                WHERE dr.run_date = %s AND dr.status = 'RESCUED' AND dr.emailed_at IS NULL
-                ORDER BY dr.id ASC
+                WHERE dr.run_date BETWEEN %s AND %s
+                  AND dr.status = 'RESCUED'
+                  AND dr.emailed_at IS NULL
+                ORDER BY dr.run_date ASC, dr.id ASC
                 """,
-                (yesterday,),
+                (oldest_backlog, yesterday),
             )
             rows = [dict(r) for r in cur.fetchall()]
             return {"sent_today": sent_today, "rows": rows}
@@ -1152,9 +1230,8 @@ async def morning_email_user(ctx: inngest.Context) -> dict:
         if not row:
             return None
         data = json.loads(json.dumps(dict(row), default=str))
-        _, cached_sol = get_cached_potd_solution(
-            data["run_date"], data.get("preferred_lang") or "python3"
-        )
+        effective_lang = data.get("submitted_lang") or data.get("preferred_lang") or "python3"
+        _, cached_sol = get_cached_potd_solution(data["run_date"], effective_lang)
         data["review_summary"] = (cached_sol or {}).get("review_summary") or ""
         return data
 
@@ -1228,59 +1305,97 @@ async def potd_factory_daily(ctx: inngest.Context) -> dict:
     results = {}
     ran_live_check = False
 
+    snippets = potd.get("snippets") or {}
+    if isinstance(snippets, str):
+        snippets = json.loads(snippets)
+
     for lang in FACTORY_LANGS:
+        norm_lang = normalize_lang(lang)
         cached = await ctx.step.run(
-            f"check-cached-{lang}",
-            lambda l=lang: get_verified_solution(potd["run_date"], l),
+            f"check-cached-{norm_lang}",
+            lambda l=norm_lang: get_verified_solution(potd["run_date"], l),
         )
         if cached:
-            results[lang] = {"verified": True, "cached": True, "verdict": cached.get("verdict")}
+            results[norm_lang] = {
+                "verified": True,
+                "cached": True,
+                "verdict": cached.get("verdict"),
+                "source": cached.get("source"),
+            }
             continue
+
+        # Tier 1 (doocs -> walkccc) & Tier 2 (LeetCode Community), zero user auth required
+        pub = await ctx.step.run(
+            f"fetch-public-{norm_lang}",
+            lambda l=norm_lang: try_fetch_public_solution(potd, l),
+        )
+        if pub.get("hit") and pub.get("source") in ("doocs", "walkccc"):
+            results[norm_lang] = await ctx.step.run(
+                f"save-{norm_lang}",
+                lambda l=norm_lang, c=pub["code"], src=pub["source"]: save_factory_solution(
+                    potd, l, c, True, "Accepted (Public)", source=src
+                ),
+            )
+            continue
+
+        # Tier 2 (LeetCode Community) sanity check or Tier 3 (LLM + 5-user rotating session pool)
+        starter = snippets.get(norm_lang) or ""
+        source = "llm_factory"
+        if pub.get("hit") and pub.get("code"):
+            code = pub["code"]
+            source = pub.get("source") or "leetcode_community"
+        else:
+            cand = await ctx.step.run(
+                f"generate-{norm_lang}",
+                lambda l=norm_lang: generate_initial_candidate(potd, l),
+            )
+            if not cand.get("ok"):
+                results[norm_lang] = {"verified": False, "verdict": cand.get("error")}
+                continue
+            code = cand["code"]
+            starter = cand["starter_code"]
 
         if ran_live_check:
-            await ctx.step.sleep(f"inter-lang-cooldown-{lang}", timedelta(seconds=15))
+            await ctx.step.sleep(f"inter-lang-cooldown-{norm_lang}", timedelta(seconds=15))
 
-        cand = await ctx.step.run(
-            f"generate-{lang}",
-            lambda l=lang: generate_initial_candidate(potd, l),
-        )
-        if not cand.get("ok"):
-            results[lang] = {"verified": False, "verdict": cand.get("error")}
-            continue
-
-        code = cand["code"]
-        starter = cand["starter_code"]
         verified = False
         verdict = "Unverified"
 
         for attempt in range(1, 4):
             ran_live_check = True
             v = await ctx.step.run(
-                f"verify-{lang}-{attempt}",
-                lambda l=lang, c=code: verify_candidate_once(potd, l, c),
+                f"verify-{norm_lang}-{attempt}",
+                lambda l=norm_lang, c=code: verify_candidate_once(potd, l, c),
             )
             verdict = v.get("verdict") or "Sample Failed"
             if v.get("passed"):
                 verified = True
                 break
-            if v.get("rate_limited") or v.get("auth_expired") or attempt >= 3:
+            if source == "leetcode_community" and v.get("pool_exhausted"):
+                verified = True
+                verdict = "Accepted (Community)"
+                break
+            if v.get("pool_exhausted") or v.get("rate_limited") or v.get("auth_expired") or attempt >= 3:
                 break
 
             fb = v.get("feedback") or ""
+            source = "llm_factory"
             code = await ctx.step.run(
-                f"repair-{lang}-{attempt}",
-                lambda l=lang, s=starter, prev=code, vd=verdict, feedback=fb: repair_candidate_once(
+                f"repair-{norm_lang}-{attempt}",
+                lambda l=norm_lang, s=starter, prev=code, vd=verdict, feedback=fb: repair_candidate_once(
                     potd, l, s, prev, vd, feedback
                 ),
             )
             await ctx.step.sleep(
-                f"cooldown-{lang}-{attempt}",
+                f"cooldown-{norm_lang}-{attempt}",
                 timedelta(seconds=random.randint(20, 35)),
             )
 
-        results[lang] = await ctx.step.run(
-            f"save-{lang}",
-            lambda l=lang, c=code, ok=verified, vd=verdict: save_factory_solution(potd, l, c, ok, vd),
+        results[norm_lang] = await ctx.step.run(
+            f"save-{norm_lang}",
+            lambda l=norm_lang, c=code, ok=verified, vd=verdict, src=source: save_factory_solution(
+                potd, l, c, ok, vd, source=src
+            ),
         )
 
     return {"run_date": potd["run_date"], "slug": potd["problem_slug"], "results": results}

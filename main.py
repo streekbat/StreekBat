@@ -16,6 +16,7 @@ from notify import (
     get_admin_chat_id,
     remove_telegram_buttons,
     send_telegram,
+    verify_and_welcome_telegram,
 )
 from workflows import ALL_FUNCTIONS, inngest_client, is_dry_run
 
@@ -117,9 +118,14 @@ def connect_user(data: ConnectPayload):
     if not health.get("ok") or not health.get("is_signed_in"):
         return {"connected": False, "detail": health}
 
+    lc_username = (health.get("username") or "").strip()
+    if not lc_username:
+        return {"connected": False, "detail": "Could not verify LeetCode username from session."}
+
     enc_sess = encrypt_text(data.leetcode_session)
     enc_csrf = encrypt_text(data.csrf_token)
 
+    # Phase 1: Validate uniqueness & shard capacity before external Telegram probe
     with get_db() as conn, conn.cursor() as cur:
         cur.execute("SELECT email FROM users WHERE telegram_chat_id = %s LIMIT 1", (data.telegram_chat_id,))
         tg_owner = cur.fetchone()
@@ -129,6 +135,19 @@ def connect_user(data: ConnectPayload):
                 return {
                     "connected": False,
                     "detail": "This Telegram Chat ID is already linked to another email.",
+                }
+
+        cur.execute(
+            "SELECT email FROM users WHERE LOWER(leetcode_username) = LOWER(%s) LIMIT 1",
+            (lc_username,),
+        )
+        lc_owner = cur.fetchone()
+        if lc_owner:
+            owner_email = lc_owner["email"] if isinstance(lc_owner, dict) else lc_owner[0]
+            if (owner_email or "").strip().lower() != email:
+                return {
+                    "connected": False,
+                    "detail": f"LeetCode account '{lc_username}' is already linked to another email.",
                 }
 
         cur.execute("SELECT 1 FROM users WHERE email = %s LIMIT 1", (email,))
@@ -143,49 +162,171 @@ def connect_user(data: ConnectPayload):
                     "detail": f"Shard {SHARD_ID} is full ({used}/{MAX_USERS_PER_SHARD}).",
                 }
 
-        cur.execute(
-            """
-            INSERT INTO users (
-                email, leetcode_username, telegram_chat_id,
-                enc_session, enc_csrf, preferred_lang, evening_slot,
-                auto_fallback_consent, session_valid, session_synced_at
-            )
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, TRUE, NOW())
-            ON CONFLICT (email) DO UPDATE SET
-                leetcode_username = EXCLUDED.leetcode_username,
-                telegram_chat_id = EXCLUDED.telegram_chat_id,
-                enc_session = EXCLUDED.enc_session,
-                enc_csrf = EXCLUDED.enc_csrf,
-                preferred_lang = EXCLUDED.preferred_lang,
-                evening_slot = EXCLUDED.evening_slot,
-                auto_fallback_consent = EXCLUDED.auto_fallback_consent,
-                session_valid = TRUE,
-                session_synced_at = NOW(),
-                updated_at = NOW();
-            """,
-            (
-                email,
-                health["username"],
-                data.telegram_chat_id,
-                enc_sess,
-                enc_csrf,
-                data.preferred_lang,
-                evening_slot,
-                data.auto_fallback_consent,
+    # Phase 2: Verify bot can actually message this Telegram Chat ID (blocks 400/403 before saving)
+    slot_display = _format_ist_time(evening_slot)
+    welcome_msg = (
+        f"Session synced! StreekBat is active for LeetCode '{lc_username}' (Evening slot: {slot_display})."
+        if is_existing
+        else f"Connected! StreekBat is now protecting LeetCode '{lc_username}' (Evening slot: {slot_display}). Type /status anytime."
+    )
+    tg_check = verify_and_welcome_telegram(data.telegram_chat_id, welcome_msg)
+    if tg_check.get("unreachable"):
+        return {
+            "connected": False,
+            "telegram_unreachable": True,
+            "detail": (
+                "Cannot reach your Telegram Chat ID. Open the StreekBat bot on Telegram, "
+                "tap Start (/start), copy the Chat ID it sends you, and try again."
             ),
-        )
+        }
 
-    return {
+    # Phase 3: Persist user (DB unique indexes guard concurrent races)
+    try:
+        with get_db() as conn, conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO users (
+                    email, leetcode_username, telegram_chat_id,
+                    enc_session, enc_csrf, preferred_lang, evening_slot,
+                    auto_fallback_consent, session_valid, expiry_alert_stage, session_synced_at
+                )
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, TRUE, 0, NOW())
+                ON CONFLICT (email) DO UPDATE SET
+                    leetcode_username = EXCLUDED.leetcode_username,
+                    telegram_chat_id = EXCLUDED.telegram_chat_id,
+                    enc_session = EXCLUDED.enc_session,
+                    enc_csrf = EXCLUDED.enc_csrf,
+                    preferred_lang = EXCLUDED.preferred_lang,
+                    evening_slot = EXCLUDED.evening_slot,
+                    auto_fallback_consent = EXCLUDED.auto_fallback_consent,
+                    session_valid = TRUE,
+                    expiry_alert_stage = 0,
+                    session_synced_at = NOW(),
+                    updated_at = NOW();
+                """,
+                (
+                    email,
+                    lc_username,
+                    data.telegram_chat_id,
+                    enc_sess,
+                    enc_csrf,
+                    data.preferred_lang,
+                    evening_slot,
+                    data.auto_fallback_consent,
+                ),
+            )
+    except Exception as exc:
+        err_low = str(exc).lower()
+        if "idx_users_leetcode_username_lower" in err_low:
+            return {
+                "connected": False,
+                "detail": f"LeetCode account '{lc_username}' is already linked to another email.",
+            }
+        if "telegram_chat_id" in err_low:
+            return {
+                "connected": False,
+                "detail": "This Telegram Chat ID is already linked to another email.",
+            }
+        raise
+
+    out = {
         "connected": True,
-        "username": health["username"],
+        "username": lc_username,
         "shard_id": SHARD_ID,
         "evening_slot": evening_slot,
     }
+    if not tg_check.get("ok"):
+        out["telegram_warning"] = tg_check.get("error")
+    return out
 
 
 @app.post("/telegram/webhook")
 async def telegram_webhook(req: Request):
     update = await req.json()
+
+    # Handle direct bot commands (/start, /id, /status, /help)
+    msg_update = update.get("message")
+    if msg_update and msg_update.get("text"):
+        chat_id = (msg_update.get("chat") or {}).get("id")
+        raw_text = (msg_update.get("text") or "").strip()
+        cmd = raw_text.split()[0].split("@")[0].lower() if raw_text.startswith("/") else ""
+
+        if chat_id and cmd in ("/start", "/id"):
+            with get_db() as conn, conn.cursor() as cur:
+                cur.execute(
+                    "SELECT leetcode_username, evening_slot, session_valid FROM users WHERE telegram_chat_id=%s LIMIT 1",
+                    (chat_id,),
+                )
+                linked = cur.fetchone()
+            if linked:
+                state = "Active" if linked.get("session_valid") else "Expired (please refresh in Chrome extension)"
+                slot_str = _format_ist_time(linked.get("evening_slot"))
+                reply = (
+                    f"Welcome back to StreekBat!\n\n"
+                    f"Your Telegram Chat ID: {chat_id}\n"
+                    f"Linked LeetCode: {linked.get('leetcode_username')}\n"
+                    f"Evening Slot: {slot_str}\n"
+                    f"Session: {state}\n\n"
+                    f"Use /status anytime to check today's POTD status."
+                )
+            else:
+                reply = (
+                    f"Welcome to StreekBat!\n\n"
+                    f"Your Telegram Chat ID: {chat_id}\n\n"
+                    f"Next step: Copy this number and paste it into the StreekBat Chrome extension to connect your LeetCode account."
+                )
+            await send_telegram(chat_id, reply)
+            return {"ok": True, "command": cmd}
+
+        if chat_id and cmd == "/status":
+            rdate = today_utc()
+            with get_db() as conn, conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT u.leetcode_username, u.evening_slot, u.preferred_lang, u.session_valid,
+                           dr.problem_title, dr.status, dr.verdict
+                    FROM users u
+                    LEFT JOIN daily_runs dr
+                      ON dr.user_id = u.id AND dr.run_date = %s
+                    WHERE u.telegram_chat_id = %s
+                    LIMIT 1
+                    """,
+                    (rdate, chat_id),
+                )
+                row = cur.fetchone()
+            if not row:
+                await send_telegram(
+                    chat_id,
+                    f"No StreekBat account linked yet.\nYour Telegram Chat ID is {chat_id} — paste it in the StreekBat Chrome extension to connect.",
+                )
+            else:
+                sess_str = "Active" if row.get("session_valid") else "Expired (refresh via Chrome extension)"
+                slot_str = _format_ist_time(row.get("evening_slot"))
+                run_status = row.get("status") or "Not checked yet"
+                prob = row.get("problem_title") or "Today's POTD"
+                reply = (
+                    f"StreekBat Status ({rdate} UTC)\n"
+                    f"LeetCode: {row.get('leetcode_username')} ({row.get('preferred_lang') or 'python3'})\n"
+                    f"Session: {sess_str}\n"
+                    f"Evening Slot: {slot_str}\n"
+                    f"Today ({prob}): {run_status}"
+                )
+                if row.get("verdict"):
+                    reply += f" ({row['verdict']})"
+                await send_telegram(chat_id, reply)
+            return {"ok": True, "command": "/status"}
+
+        if chat_id and cmd == "/help":
+            await send_telegram(
+                chat_id,
+                f"StreekBat Bot Commands:\n"
+                f"/start or /id — Get your Telegram Chat ID ({chat_id})\n"
+                f"/status — Check your LeetCode session & today's POTD status",
+            )
+            return {"ok": True, "command": "/help"}
+
+        return {"ok": True}
+
     cb = update.get("callback_query")
     if not cb:
         return {"ok": True}

@@ -145,3 +145,38 @@ async def send_admin_alert(
     if admin_id:
         return await send_telegram(admin_id, text, buttons=buttons, silent=silent)
     return None
+def verify_and_welcome_telegram(chat_id: int, text: str) -> dict:
+    """Sync reachability probe + confirmation message used by /connect.
+    Flags unreachable=True only on definitive Telegram 400/403 errors (never started bot / blocked / bad ID).
+    """
+    if not chat_id:
+        return {"ok": False, "unreachable": True, "error": "Valid Telegram Chat ID is required."}
+    if not os.getenv("TELEGRAM_BOT_TOKEN", "").strip():
+        return {"ok": True, "unreachable": False, "skipped": True}
+
+    payload = {"chat_id": int(chat_id), "text": text}
+    try:
+        with httpx.Client(timeout=10) as client:
+            resp = client.post(_tg_url("sendMessage"), json=payload)
+            try:
+                data = resp.json()
+            except ValueError:
+                data = {}
+            if resp.is_success and data.get("ok"):
+                return {
+                    "ok": True,
+                    "unreachable": False,
+                    "message_id": (data.get("result") or {}).get("message_id"),
+                }
+            desc = str(data.get("description") or f"HTTP {resp.status_code}")
+            unreachable = resp.status_code in (400, 403)
+            logger.warning("verify_and_welcome_telegram failed (%s): %s", resp.status_code, desc)
+            return {
+                "ok": False,
+                "unreachable": unreachable,
+                "status_code": resp.status_code,
+                "error": desc,
+            }
+    except httpx.HTTPError as exc:
+        logger.warning("verify_and_welcome_telegram network error: %s", exc)
+        return {"ok": False, "unreachable": False, "error": str(exc)}

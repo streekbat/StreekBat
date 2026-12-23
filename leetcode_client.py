@@ -87,7 +87,7 @@ def check_session_health(lc_session: str, csrf_token: str) -> dict:
     }
 
 
-def fetch_daily_problem(lc_session: str, csrf_token: str) -> dict:
+def fetch_daily_problem(lc_session: str = "", csrf_token: str = "") -> dict:
     payload = {
         "query": """
         query questionOfToday {
@@ -100,6 +100,7 @@ def fetch_daily_problem(lc_session: str, csrf_token: str) -> dict:
             userStatus
             question {
               questionId
+              questionFrontendId
               title
               titleSlug
               difficulty
@@ -133,6 +134,7 @@ def fetch_daily_problem(lc_session: str, csrf_token: str) -> dict:
         "is_signed_in": bool(user_status.get("isSignedIn")),
         "username": user_status.get("username"),
         "question_id": q["questionId"],
+        "question_frontend_id": str(q.get("questionFrontendId") or q["questionId"]),
         "title": q["title"],
         "slug": q["titleSlug"],
         "difficulty": q["difficulty"],
